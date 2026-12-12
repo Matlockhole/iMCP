@@ -9,21 +9,15 @@ permissions:
 
 jobs:
   verify:
-    name: ${{ matrix.branch }} on macOS 26
-    runs-on: macos-26
+    name: ${{ matrix.branch }} on macOS 15
+    runs-on: macos-15
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.0.app/Contents/Developer
     timeout-minutes: 18
     strategy:
       fail-fast: false
       matrix:
         include:
-          - branch: calendar-write-scope
-            revision: '474ac3024b66f244059f877164b0f6eb646502c5'
-          - branch: mail-actions
-            revision: 'b29f98bc2754b053cf93492adfe5560ec37c2b80'
-          - branch: mail-search
-            revision: '33ff217986a4c6c94a36044b896e2367c8788f83'
-          - branch: mail-attachments
-            revision: '348301b9a80ffa702b0d56a7728465c2d0943f65'
           - branch: mail-and-calendar
             revision: 'aab7d8cbbb7282c4c23bad820819c1641a8f022a'
     steps:
