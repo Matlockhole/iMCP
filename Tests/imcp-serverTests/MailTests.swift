@@ -1,6 +1,7 @@
 import Foundation
 import Envelope
 import SQLite3
+import AppKit
 import XCTest
 
 final class MailTests: XCTestCase {
@@ -234,6 +235,64 @@ final class MailIndexTests: XCTestCase {
         }
     }
 
+    func testTextFromASearchablePDF() async throws {
+        let data = NSMutableData()
+        let consumer = try XCTUnwrap(CGDataConsumer(data: data))
+        var bounds = CGRect(x: 0, y: 0, width: 300, height: 200)
+        let context = try XCTUnwrap(CGContext(consumer: consumer, mediaBox: &bounds, nil))
+        context.beginPDFPage(nil)
+        context.textPosition = CGPoint(x: 20, y: 100)
+        CTLineDraw(CTLineCreateWithAttributedString(NSAttributedString(string: "Appointment")), context)
+        context.endPDFPage()
+        context.closePDF()
+        try fixture.writeMessage(
+            rowID: 1,
+            mime: """
+                Message-ID: <message-1@example.com>
+                Content-Type: multipart/mixed; boundary=b
+
+                --b
+
+                Meeting
+                --b
+                Content-Type: application/pdf
+                Content-Disposition: attachment; filename=invite.pdf
+                Content-Transfer-Encoding: base64
+
+                \((data as Data).base64EncodedString())
+                --b--
+                """
+        )
+        let result = try await call("mail_attachments_read", ["id": "V10:1:1", "partID": "2", "format": "text"])
+        XCTAssertTrue(try XCTUnwrap(result.objectValue?["content"]?.stringValue).contains("Appointment"))
+    }
+
+    func testReadCalendarAttachmentWithoutImportingIt() async throws {
+        try fixture.writeMessage(
+            rowID: 1,
+            mime: """
+                Message-ID: <message-1@example.com>
+                Content-Type: multipart/mixed; boundary=b
+
+                --b
+
+                Meeting
+                --b
+                Content-Type: text/calendar
+                Content-Disposition: attachment; filename=invite.ics
+
+                BEGIN:VCALENDAR
+                END:VCALENDAR
+                --b--
+                """
+        )
+        let raw = try await call("mail_attachments_read", ["id": "V10:1:1", "partID": "2"])
+        let text = try await call("mail_attachments_read", ["id": "V10:1:1", "partID": "2", "format": "text"])
+        let content = try XCTUnwrap(text.objectValue?["content"]?.stringValue)
+        XCTAssertTrue(content.contains("BEGIN:VCALENDAR"))
+        XCTAssertEqual(raw.objectValue?["content"], .string(Data(content.utf8).base64EncodedString()))
+    }
+
     func testUnsupportedMetadataFiltersDoNotReportAnEmptyMailbox() async throws {
         for filter in [["isFlagged": Value.bool(false)], ["recipient": Value.string("a@example.test")]] {
             do {
@@ -281,7 +340,7 @@ final class MailIndexTests: XCTestCase {
         XCTAssertEqual(content["encodingFormat"], "text/plain")
         XCTAssertEqual(
             content["attachment"]?.arrayValue,
-            [["name": "budget.csv", "encodingFormat": "text/csv", "isStoredSeparately": false]]
+            [["partID": "2", "name": "budget.csv", "encodingFormat": "text/csv", "isStoredSeparately": false]]
         )
         let headers = try XCTUnwrap(content["headers"]?.arrayValue)
         XCTAssertTrue(headers.contains(["name": "Subject", "value": "Quarterly budget"]))
@@ -332,8 +391,8 @@ final class MailIndexTests: XCTestCase {
         XCTAssertEqual(
             content["attachment"]?.arrayValue,
             [
-                ["name": .null, "encodingFormat": "image/png", "isStoredSeparately": true],
-                ["name": "budget.pdf", "encodingFormat": "application/pdf", "isStoredSeparately": true],
+                ["partID": "1.2", "name": .null, "encodingFormat": "image/png", "isStoredSeparately": true],
+                ["partID": "2", "name": "budget.pdf", "encodingFormat": "application/pdf", "isStoredSeparately": true],
             ]
         )
     }

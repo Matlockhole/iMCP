@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import Envelope
 import OSLog
+import PDFKit
 
 private let flagColors = ["red", "orange", "yellow", "green", "blue", "purple", "gray"]
 
@@ -237,6 +238,40 @@ final class MailService: NSObject, Service, NSOpenSavePanelDelegate, Sendable {
         }
 
         Tool(
+            name: "mail_attachments_read",
+            description:
+                "Read a downloaded attachment from Mail as base64 or extract text from a PDF or calendar file. Never opens links or imports events.",
+            inputSchema: .object(
+                properties: [
+                    "id": .string(description: "Message @id from mail_messages_read"),
+                    "partID": .string(description: "Attachment partID within that message"),
+                    "format": .string(default: "base64", enum: ["base64", "text"]),
+                ],
+                required: ["id", "partID"],
+                additionalProperties: false
+            ),
+            annotations: .init(title: "Read Mail Attachment", readOnlyHint: true, openWorldHint: false)
+        ) { arguments in
+            guard let raw = try arguments.string("id"), let id = Envelope.Message.Identifier(raw),
+                let part = try arguments.string("partID"), !part.isEmpty
+            else { throw MailError.invalidArgument("Use id and partID from mail_messages_read.") }
+            let format = try arguments.string("format") ?? "base64"
+            guard ["base64", "text"].contains(format) else {
+                throw MailError.invalidArgument("Unknown attachment format.")
+            }
+            let (attachment, data) = try await self.withStore { store in
+                try await store.readAttachment(id, partID: part)
+            }
+            var output = attachment.value.objectValue ?? [:]
+            output["contentSize"] = .int(data.count)
+            output["encoding"] = .string(format)
+            output["content"] = .string(
+                try format == "text" ? attachment.extractText(data) : data.base64EncodedString()
+            )
+            return Value.object(output)
+        }
+
+        Tool(
             name: "mail_compose",
             description: "Open a compose URL in the default email app. Does not save or send a message.",
             inputSchema: .object(
@@ -460,6 +495,7 @@ enum MailError: LocalizedError, CustomStringConvertible, Equatable {
     case accessExpired
     case folderNotReadable
     case composeFailed
+    case attachmentTextUnavailable
 
     var description: String { localizedDescription }
 
@@ -472,6 +508,8 @@ enum MailError: LocalizedError, CustomStringConvertible, Equatable {
         case .folderNotReadable:
             return
                 "Mail folder access is unavailable. Switch Mail off and on to select ~/Library/Mail. Composition remains available."
+        case .attachmentTextUnavailable:
+            return "Text unavailable. Use base64, or a smaller UTF-8 calendar or searchable PDF."
         case .composeFailed:
             return "The default email app could not open the compose URL."
         }
@@ -588,10 +626,40 @@ extension Envelope.Content.Attachment {
     /// The attachment as a JSON object for tool output.
     var value: Value {
         [
+            "partID": .string(partID),
             "name": filename.map(Value.string) ?? .null,
             "encodingFormat": .string(mediaType),
             "isStoredSeparately": .bool(isStoredSeparately),
         ]
+    }
+}
+
+extension Envelope.Content.Attachment {
+    /// Only read text already in the file. No OCR, rendering, URL loading or event imports.
+    func extractText(_ data: Data) throws -> String {
+        let suffix = filename?.lowercased() ?? ""
+        let limit = 100_000
+        if mediaType == "text/calendar" || suffix.hasSuffix(".ics") {
+            guard let text = String(data: data, encoding: .utf8), text.count <= limit else {
+                throw MailError.attachmentTextUnavailable
+            }
+            return text
+        }
+        guard mediaType == "application/pdf" || suffix.hasSuffix(".pdf"),
+            let pdf = PDFDocument(data: data), !pdf.isLocked, pdf.allowsCopying, pdf.pageCount <= 200
+        else { throw MailError.attachmentTextUnavailable }
+        var result = ""
+        for index in 0 ..< pdf.pageCount {
+            try Task.checkCancellation()
+            guard let page = pdf.page(at: index) else { throw MailError.attachmentTextUnavailable }
+            if index > 0 { result += "\n" }
+            result += page.string ?? ""
+            guard result.utf8.count <= limit else { throw MailError.attachmentTextUnavailable }
+        }
+        guard !result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw MailError.attachmentTextUnavailable
+        }
+        return result
     }
 }
 
