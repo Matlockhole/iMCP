@@ -54,6 +54,8 @@ struct ServiceConfig: Identifiable {
 }
 
 enum ServiceRegistry {
+    private static let mail = MailService(confirmer: MacOutboundConfirmer())
+
     static let services: [any Service] = {
         var services: [any Service] = [
             CalendarService.shared,
@@ -63,7 +65,7 @@ enum ServiceRegistry {
             HomeService.shared,
             LocationService.shared,
             MapsService.shared,
-            MailService.shared,
+            mail,
             MessageService.shared,
             MusicService.shared,
             NotesService.shared,
@@ -166,7 +168,7 @@ enum ServiceRegistry {
                 summary: "Search and read the mail stored on your Mac, and open new drafts in your email app.",
                 iconName: "envelope.fill",
                 color: .blue,
-                service: MailService.shared,
+                service: mail,
                 binding: mailEnabled
             ),
             ServiceConfig(

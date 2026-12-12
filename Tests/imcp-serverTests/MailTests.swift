@@ -415,6 +415,671 @@ final class MailIndexTests: XCTestCase {
         }
     }
 
+    private struct Answer: OutboundConfirming {
+        let answer: OutboundConfirmationAnswer
+
+        func confirm(_ request: OutboundConfirmationRequest) async -> OutboundConfirmationAnswer {
+            XCTAssertEqual(request.details.map(\.value), MailIndexTests.fields.dropLast().map { $0 })
+            XCTAssertEqual(request.body, MailIndexTests.fields.last)
+            return answer
+        }
+    }
+
+    private static let fields = [
+        "alias@work.test", "somebody@outside.test", "copy@example.com", "private@example.net", "Subject",
+        "Hello\nthere",
+    ]
+
+    func testDeliveryScriptCompiles() throws {
+        let script = try XCTUnwrap(NSAppleScript(source: MailAutomation.deliverySource))
+        var error: NSDictionary?
+        XCTAssertTrue(script.compileAndReturnError(&error), "\(String(describing: error))")
+    }
+
+    func testDraftTokensAreBoundToOneConnectionAndExpire() async throws {
+        let store = MailDraftStore()
+        let connection = UUID()
+        let now = ContinuousClock.now
+        let draft = try MailDraft(id: 1, connection: connection, sender: Self.fields[0], fields: Self.fields, now: now)
+        let token = await store.insert(draft)
+        do {
+            _ = try await store.take(token, connection: UUID())
+            XCTFail("Another connection must not use this draft")
+        } catch { XCTAssertEqual(error as? DeliveryError, .unavailable) }
+        do {
+            _ = try await store.take(token, connection: connection, now: now.advanced(by: .seconds(601)))
+            XCTFail("Expired")
+        } catch { XCTAssertEqual(error as? DeliveryError, .unavailable) }
+    }
+
+    func testChangedDraftCannotBeApproved() throws {
+        let draft = try MailDraft(id: 1, connection: UUID(), sender: Self.fields[0], fields: Self.fields)
+        for index in Self.fields.indices {
+            var changed = Self.fields
+            changed[index] += "x"
+            XCTAssertThrowsError(try draft.approval(for: changed))
+        }
+        var invalid = Self.fields
+        invalid[4] = "subject\nTo: hidden@example.com"
+        XCTAssertThrowsError(try MailDraft(id: 1, connection: UUID(), sender: Self.fields[0], fields: invalid))
+        invalid[4] = String(repeating: "a", count: 250)
+        XCTAssertThrowsError(try MailDraft(id: 1, connection: UUID(), sender: Self.fields[0], fields: invalid))
+    }
+
+    func testDeliveryRequiresAnOptInBeyondAutomation() throws {
+        let service = MailService(
+            confirmer: Answer(answer: .approved),
+            sendingEnabled: { false },
+            automationEnabled: { true }
+        )
+        XCTAssertFalse(service.isToolListed("mail_send"))
+    }
+
+    func testOneApprovalCoversOnlyOneSubmission() async throws {
+        for answer in [OutboundConfirmationAnswer.declined, .timedOut, .busy, .approved] {
+            let service = MailService(
+                confirmer: Answer(answer: answer),
+                sendingEnabled: { true },
+                automationEnabled: { true }
+            ) { call in
+                switch call.name {
+                case "senders": return ["primary@example.com", Self.fields[0]]
+                case "openDraft":
+                    XCTAssertEqual(call.parameters.first, .string(Self.fields[0]))
+                    return ["draft", "123"]
+                case "reviewDraft": return Self.fields
+                case "deliverDraft":
+                    XCTAssertEqual(answer, .approved)
+                    XCTAssertEqual(call.parameters, [.string("123"), .strings(Self.fields)])
+                    return ["submitted"]
+                default: XCTFail(call.name); return []
+                }
+            }
+
+            try await ToolCallContext.$connectionID.withValue(UUID()) {
+                let draft = try await service.call(
+                    tool: "mail_compose",
+                    with: [
+                        "sender": .string(Self.fields[0]), "to": .string(Self.fields[1]),
+                        "cc": .string(Self.fields[2]), "bcc": .string(Self.fields[3]),
+                        "subject": .string(Self.fields[4]), "body": .string(Self.fields[5]),
+                    ]
+                )
+                let token = try XCTUnwrap(draft?.objectValue?["draftID"])
+                do {
+                    let result = try await service.call(tool: "mail_send", with: ["draftID": token])
+                    XCTAssertEqual(answer, .approved)
+                    XCTAssertEqual(result?.objectValue?["status"], "submittedToMail")
+                } catch {
+                    XCTAssertNotEqual(answer, .approved)
+                    XCTAssertTrue(error is OutboundConfirmationError)
+                }
+                do {
+                    _ = try await service.call(tool: "mail_send", with: ["draftID": token])
+                    XCTFail("Must consume the token even on decline")
+                } catch { XCTAssertEqual(error as? DeliveryError, .unavailable) }
+            }
+        }
+    }
+
+    func testQueuedOperationsRespectRevokedPermissions() throws {
+        let suite = "MailTests-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: "mailEnabled")
+        defaults.set(true, forKey: MailService.automationKey)
+        try MailAutomation.checkAccess(for: "moveMessage", defaults: defaults)
+        defaults.set(try JSONEncoder().encode(["mail_messages_move"]), forKey: "disabledTools")
+        XCTAssertThrowsError(try MailAutomation.checkAccess(for: "moveMessage", defaults: defaults))
+        try MailAutomation.checkAccess(for: "updateMessage", defaults: defaults)
+        defaults.set(false, forKey: "isEnabled")
+        XCTAssertThrowsError(try MailAutomation.checkAccess(for: "updateMessage", defaults: defaults))
+    }
+
+    func testNewTextPrecedesNestedQuotesInBothAlternatives() throws {
+        for (text, html) in [
+            ("Earlier\n> Older\n>> Oldest\nEarlier again", false),
+            (
+                "<html><body>Earlier<blockquote>Older<blockquote>Oldest</blockquote></blockquote>Earlier again</body></html>",
+                true
+            ),
+        ] {
+            let original = MailMIME.Original(
+                messageID: "parent@example.org",
+                references: ["<root@example.org>"],
+                author: "person@example.org",
+                content: text,
+                isHTML: html
+            )
+            let result = try MailMIME.alternatives(body: "New <text>\n2 & 3", original: original)
+            XCTAssertTrue(result.plain.hasPrefix("New <text>\r\n2 & 3\r\n\r\nperson@example.org wrote:"))
+            XCTAssertTrue(
+                result.plain.hasSuffix("> Earlier\r\n>> Older\r\n>>> Oldest\r\n> Earlier again"),
+                result.plain
+            )
+            let first = try XCTUnwrap(result.html.range(of: "<blockquote"))
+            XCTAssertTrue(result.html[..<first.lowerBound].contains("New &lt;text&gt;"))
+            XCTAssertTrue(result.html[..<first.lowerBound].contains("2 &amp; 3"))
+            XCTAssertEqual(result.html.components(separatedBy: "<blockquote").count, 4)
+            XCTAssertEqual(result.html.components(separatedBy: "</blockquote>").count, 4)
+            XCTAssertFalse(result.html[first.lowerBound...].contains("New &lt;text&gt;"))
+        }
+    }
+
+    func testMIMERejectsInjectedHeadersAndLinksNeverBecomeActiveMarkup() throws {
+        let original = MailMIME.Original(
+            messageID: "parent@example.org",
+            references: [],
+            author: "person@example.org",
+            content:
+                "<html><body><a href='https://example.org'>Text</a><script>hidden</script><img src='http://example.org'></body></html>",
+            isHTML: true
+        )
+        let text = try MailMIME.alternatives(body: "<blockquote>Hi", original: original)
+        XCTAssertFalse(text.html.contains("href"))
+        XCTAssertFalse(text.html.contains("hidden"))
+        XCTAssertFalse(text.html.contains("<img"))
+        XCTAssertTrue(text.html.contains("&lt;blockquote&gt;"))
+        XCTAssertThrowsError(
+            try MailMIME.render(
+                from: "team@example.org",
+                to: "other@example.org",
+                subject: "hello\r\nBcc: other@example.org",
+                body: "test",
+                original: nil,
+                id: UUID()
+            )
+        )
+        for invalid in ["to@example.org,foo@example.org", "foo@example.com\nBcc:x", "name <foo@example.com>", "a@*"] {
+            XCTAssertThrowsError(try MailPolicy.address(invalid))
+        }
+    }
+
+    func testUnattendedSubmissionUsesOneExactRuleAndRFCReplyHeaders() async throws {
+        let suite = "MailTests-\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let rule = MailPolicy(
+            id: UUID(),
+            client: "trusted-record",
+            clientIssuedAt: Date(),
+            sender: "alias@work.test",
+            recipient: "person@outside.test",
+            host: "smtp.work.test",
+            port: 587,
+            username: "main@work.test"
+        )
+        XCTAssertEqual(rule.endpoint, "smtp://smtp.work.test:587")
+        try fixture.writeMessage(
+            rowID: 1,
+            mime: """
+                Message-ID: <message-1@example.com>
+                References: <earlier@outside.test>
+                From: Person <person@outside.test>
+                To: alias@work.test
+                Subject: Hello
+
+                One
+                > Two
+                """
+        )
+        let transport = MailSubmission(enabled: { true }, rules: { [rule] }, attempts: MailAttempts(suite: suite)) {
+            profile,
+            bytes in
+            XCTAssertEqual(profile, rule)
+            let raw = String(decoding: bytes, as: UTF8.self)
+            XCTAssertTrue(raw.contains("In-Reply-To: <message-1@example.com>"))
+            XCTAssertTrue(raw.contains("References: <earlier@outside.test>\r\n <message-1@example.com>"))
+            XCTAssertTrue(raw.contains("From: alias@work.test\r\nTo: person@outside.test"))
+            let file = Data("\(bytes.count)\n".utf8) + bytes
+            let parsed = try Envelope.Content(emlx: file)
+            XCTAssertTrue(parsed.body.hasPrefix("Thanks!"))
+            XCTAssertTrue(parsed.body.contains(">> Two"))
+            XCTAssertEqual(parsed.headers.first { $0.name == "Subject" }?.value, "Re: Hello")
+        }
+        let service = MailService(mailDirectoryURL: fixture.root, automatic: transport, automationEnabled: { true }) {
+            call in
+            switch call.name {
+            case "originalRecipients": return ["alias@work.test"]
+            case "originalSenders": return ["main@work.test", "alias@work.test"]
+            case "replyDestination": return ["person@outside.test"]
+            default: XCTFail("No drafts or Mail sends are allowed on this route"); return []
+            }
+        }
+        let args: [String: Value] = [
+            "requestID": .string(UUID().uuidString), "body": "Thanks!", "replyTo": "V10:1:1",
+            "messageID": "message-1@example.com",
+        ]
+        for client in [nil, "someone else"] {
+            await ToolCallContext.$trustedRecordID.withValue(client) {
+                do {
+                    _ = try await service.call(tool: "mail_send_automatic", with: args)
+                    XCTFail("Untrusted client")
+                } catch { XCTAssertEqual(error as? AutomaticMailError, .notAllowed) }
+            }
+        }
+        try await ToolCallContext.$trustedRecordID.withValue(rule.client) {
+            do {
+                _ = try await service.call(
+                    tool: "mail_send_automatic",
+                    with: args.merging(["bcc": "hidden@work.test"]) { _, rhs in rhs }
+                )
+                XCTFail("Unapproved recipient")
+            } catch { XCTAssertEqual(error as? AutomaticMailError, .invalid) }
+            let preview = try await service.call(tool: "mail_send_automatic", with: args)
+            XCTAssertEqual(preview?.objectValue?["status"], "preview")
+            XCTAssertEqual(preview?.objectValue?["to"], "person@outside.test")
+            let send = args.merging(["submit": true]) { _, rhs in rhs }
+            let result = try await service.call(tool: "mail_send_automatic", with: send)
+            XCTAssertEqual(result?.objectValue?["status"], "acceptedBySMTP")
+            do {
+                _ = try await service.call(tool: "mail_send_automatic", with: send)
+                XCTFail("Repeated message")
+            } catch { XCTAssertEqual(error as? AutomaticMailError, .duplicate) }
+        }
+    }
+
+    func testNewMessagesUseTheSelectedAccountAndRejectWrongDestinations() async throws {
+        for (index, address) in ["alias@work.test", "main@personal.test", "other@example.net"].enumerated() {
+            let suite = "MailTests-\(UUID().uuidString)"
+            defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+            let rule = MailPolicy(
+                id: UUID(),
+                client: "verified",
+                clientIssuedAt: Date(),
+                sender: address,
+                recipient: "one@outside.test",
+                host: "smtp.provider.test",
+                port: 465,
+                username: "user"
+            )
+            XCTAssertEqual(rule.endpoint, "smtps://smtp.provider.test:465")
+            let transport = MailSubmission(enabled: { true }, rules: { [rule] }, attempts: MailAttempts(suite: suite)) {
+                profile,
+                data in
+                XCTAssertEqual(profile.sender, address)
+                XCTAssertTrue(
+                    String(decoding: data, as: UTF8.self).hasPrefix("From: \(address)\r\nTo: one@outside.test\r\n")
+                )
+            }
+            let service = MailService(automatic: transport, automationEnabled: { true }) { call in
+                XCTAssertEqual(call.name, "senders")
+                return ["alias@work.test", "main@personal.test", "other@example.net"]
+            }
+            var input: [String: Value] = [
+                "requestID": .string(UUID().uuidString), "sender": .string(address), "to": "unapproved@example.com",
+                "subject": "Rückfrage \(index)", "body": "Hello!", "submit": true,
+            ]
+            try await ToolCallContext.$trustedRecordID.withValue(rule.client) {
+                do {
+                    _ = try await service.call(tool: "mail_send_automatic", with: input)
+                    XCTFail("No rule for this recipient")
+                } catch { XCTAssertEqual(error as? AutomaticMailError, .notAllowed) }
+                input["to"] = .string(rule.recipient)
+                let result = try await service.call(tool: "mail_send_automatic", with: input)
+                XCTAssertEqual(result?.objectValue?["sender"], .string(address))
+            }
+        }
+    }
+
+    func testRevokedClientDoesNotRegainDeliveryRulesOnReapproval() throws {
+        let storage = InMemoryClientRecordStorage()
+        var record = ClientRecord(id: "record", name: "Client", issuedAt: Date(), isTrusted: true)
+        let rule = MailPolicy(
+            id: UUID(),
+            client: record.id,
+            clientIssuedAt: record.issuedAt,
+            sender: "alias@work.test",
+            recipient: "one@outside.test",
+            host: "smtp.provider.test",
+            port: 587,
+            username: "user"
+        )
+        let rules = try JSONDecoder().decode([MailPolicy].self, from: JSONEncoder().encode([rule]))
+        try storage.save(record)
+        XCTAssertEqual(try MailSubmission.activeRules(rules, storage: storage), [rule])
+        try storage.delete(id: record.id)
+        XCTAssertTrue(try MailSubmission.activeRules(rules, storage: storage).isEmpty)
+        record.issuedAt.addTimeInterval(1)
+        try storage.save(record)
+        XCTAssertTrue(try MailSubmission.activeRules(rules, storage: storage).isEmpty)
+        storage.error = AutomaticMailError.notAllowed
+        XCTAssertThrowsError(try MailSubmission.activeRules(rules, storage: storage))
+    }
+
+    func testAutomaticAttemptLimitsPersistAcrossRecreation() async throws {
+        let suite = "MailTests-\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let attempts = MailAttempts(suite: suite)
+        let now = Date()
+        try await attempts.reserve(UUID(), fingerprint: Data([1]), now: now)
+        try await attempts.reserve(UUID(), fingerprint: Data([2]), now: now)
+        do {
+            try await MailAttempts(suite: suite).reserve(UUID(), fingerprint: Data([1]), now: now)
+            XCTFail("Duplicate content")
+        } catch { XCTAssertEqual(error as? AutomaticMailError, .duplicate) }
+        do {
+            try await attempts.reserve(UUID(), fingerprint: Data([3]), now: now)
+            XCTFail("Burst")
+        } catch { XCTAssertEqual(error as? AutomaticMailError, .limit) }
+        try await attempts.reserve(UUID(), fingerprint: Data([3]), now: now.addingTimeInterval(61))
+    }
+
+    func testAutomationRequiresSeparateOptIn() async throws {
+        let off = MailService(automationEnabled: { false })
+        for name in ["mail_messages_move", "mail_messages_update", "mail_senders_list"] {
+            XCTAssertFalse(off.isToolListed(name))
+            let result = try await off.call(tool: name, with: [:])
+            XCTAssertNil(result)
+        }
+        let compose = try XCTUnwrap(off.tools.first { $0.name == "mail_compose" })
+        XCTAssertFalse(try compose.definitionJSON().contains("replyTo"))
+        do {
+            _ = try await compose(["replyTo": "V10:1:1"])
+            XCTFail("Must not fall back to mailto")
+        } catch { XCTAssertEqual(error as? MailActionError, .disabled) }
+    }
+
+    func testAppleMailFieldCheckIsExactIncludingCaseAndWhitespace() async throws {
+        let expected = ["A@example.test", "abc@example.test", "Grüße", "First\nSecond 👋"]
+        for index in -1 ..< expected.count {
+            var actual = expected
+            if index >= 0 {
+                actual[index] = ["a@example.test", "abd@example.test", "Grusse", "First\nSecond 👋 "][index]
+            }
+            // Only the pure comparison subroutine runs. It sends no events to Mail.
+            let result = try await NSAppleScript.execute(
+                MailSubmission.nativeSource,
+                calling: .init("exactFields", [.strings(expected), .strings(actual)])
+            )
+            XCTAssertEqual(result.booleanValue, index == -1)
+        }
+    }
+
+    private func nativeRule() -> MailPolicy {
+        MailPolicy(
+            id: UUID(),
+            client: "test",
+            clientIssuedAt: Date(),
+            sender: "alias@work.test",
+            recipient: "person@outside.test",
+            host: "",
+            port: 0,
+            username: "",
+            transport: .appleMail
+        )
+    }
+
+    func testNativeApprovalIsBoundToRouteAndDestination() throws {
+        let rule = nativeRule()
+        try rule.validate()
+        let persisted = try JSONDecoder().decode(MailPolicy.self, from: JSONEncoder().encode(rule))
+        XCTAssertEqual(persisted.approvalIdentifier, rule.approvalIdentifier)
+        var changed = rule
+        changed.transport = nil
+        XCTAssertThrowsError(try changed.validate())
+        XCTAssertNotEqual(changed.approvalIdentifier, rule.approvalIdentifier)
+        let other = MailPolicy(
+            id: rule.id,
+            client: rule.client,
+            clientIssuedAt: rule.clientIssuedAt,
+            sender: rule.sender,
+            recipient: "other@outside.test",
+            host: "",
+            port: 0,
+            username: "",
+            transport: .appleMail
+        )
+        XCTAssertNotEqual(other.approvalIdentifier, rule.approvalIdentifier)
+    }
+
+    func testNativeRoutePreviewsAndNeverRetriesOrSwitchesToSMTP() async throws {
+        let suite = "MailTests-\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let rule = nativeRule()
+        let attempts = MailAttempts(suite: suite)
+        let called = expectation(description: "Only the two explicit submissions")
+        called.expectedFulfillmentCount = 2
+        let transport = MailSubmission(
+            enabled: { true },
+            rules: { [rule] },
+            attempts: attempts,
+            submitNative: { policy, subject, body in
+                XCTAssertEqual(policy, rule)
+                XCTAssertEqual(body, "One\nTwo")
+                called.fulfill()
+                if subject == "Timeout" { throw AutomaticMailError.nativeUnknown }
+            }
+        ) { _, _ in XCTFail("No SMTP fallback") }
+        let service = MailService(automatic: transport, automationEnabled: { true }) { call in
+            XCTAssertEqual(call.name, "senders")
+            return ["different@personal.test", rule.sender]
+        }
+        try await ToolCallContext.$trustedRecordID.withValue(rule.client) {
+            var args: [String: Value] = [
+                "requestID": .string(UUID().uuidString), "sender": .string(rule.sender),
+                "to": .string(rule.recipient), "subject": "Test", "body": "One\r\nTwo",
+            ]
+            let preview = try await service.call(tool: "mail_send_automatic", with: args)
+            XCTAssertEqual(preview?.objectValue?["transport"], "appleMail")
+            XCTAssertEqual(preview?.objectValue?["status"], "preview")
+            args["submit"] = true
+            let result = try await service.call(tool: "mail_send_automatic", with: args)
+            XCTAssertEqual(result?.objectValue?["status"], "submittedToMail")
+            args["subject"] = "Timeout"
+            for expected in [AutomaticMailError.nativeUnknown, .duplicate] {
+                args["requestID"] = .string(UUID().uuidString)
+                do {
+                    _ = try await service.call(tool: "mail_send_automatic", with: args)
+                    XCTFail("Unexpected submission")
+                } catch { XCTAssertEqual(error as? AutomaticMailError, expected) }
+                args["body"] = "One\nTwo"
+            }
+        }
+        await fulfillment(of: [called], timeout: 1)
+    }
+
+    func testNativeRuleCannotTurnReplyIntoNewMessage() async throws {
+        let rule = nativeRule()
+        let suite = "MailTests-\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let transport = MailSubmission(
+            enabled: { true },
+            rules: { [rule] },
+            attempts: MailAttempts(suite: suite),
+            submitNative: { _, _, _ in XCTFail("No native reply") }
+        ) { _, _ in XCTFail("No SMTP fallback") }
+        let service = MailService(mailDirectoryURL: fixture.root, automatic: transport, automationEnabled: { true }) {
+            call in
+            switch call.name {
+            case "originalRecipients", "originalSenders": return [rule.sender]
+            case "replyDestination": return [rule.recipient]
+            default: XCTFail("No draft"); return []
+            }
+        }
+        await ToolCallContext.$trustedRecordID.withValue(rule.client) {
+            do {
+                _ = try await service.call(
+                    tool: "mail_send_automatic",
+                    with: [
+                        "submit": true,
+                        "requestID": .string(UUID().uuidString), "body": "Thanks", "replyTo": "V10:1:1",
+                        "messageID": "message-1@example.com",
+                    ]
+                )
+                XCTFail("No submission")
+            } catch { XCTAssertEqual(error as? AutomaticMailError, .nativeReply) }
+        }
+    }
+
+    func testFlowedTextQuoteDepthAndSignature() throws {
+        var original = MailMIME.Original(
+            messageID: "one@test.test",
+            references: [],
+            author: "one@test.test",
+            content: "One \r\ntwo\r\n> Older \r\n> words\r\n>> Deep \r\n> Back\r\n-- \r\nName\r\n > literal",
+            isHTML: false,
+            flowedDeleteSpace: false
+        )
+        XCTAssertEqual(try MailMIME.originalLines(original).map(\.depth), [1, 2, 3, 2, 1, 1, 1])
+        XCTAssertEqual(
+            try MailMIME.originalLines(original).map(\.text),
+            ["One two", "Older words", "Deep ", "Back", "-- ", "Name", "> literal"]
+        )
+        original.flowedDeleteSpace = true
+        XCTAssertEqual(try MailMIME.originalLines(original).first?.text, "Onetwo")
+    }
+
+    func testAmbiguousAndUnsafeQuotingIsRefused() throws {
+        for text in [
+            "  > Already quoted", "Hello\r\n> Old", "Hi\u{2028}> Old", String(repeating: "\n", count: 12500) + "text",
+        ] {
+            XCTAssertThrowsError(try MailMIME.alternatives(body: text, original: nil))
+        }
+        for content in [
+            "<div id='divRplyFwdMsg'>Old</div>", "<div class='gmail_quote'>Old</div>",
+            "<div>Hidden&#x202e; text</div>", "<div hidden='hidden'>Hidden</div>",
+        ] {
+            let original = MailMIME.Original(
+                messageID: "a@test.test",
+                references: [],
+                author: "one@test.test",
+                content: content,
+                isHTML: true
+            )
+            XCTAssertThrowsError(try MailMIME.alternatives(body: "New", original: original), content)
+        }
+    }
+
+    func testNestedHTMLDoesNotCountLiteralMarkersTwice() throws {
+        let original = MailMIME.Original(
+            messageID: "a@test.test",
+            references: [],
+            author: "one@test.test",
+            content:
+                "<div>First</div><div style='display: none'>hidden</div><blockquote>&gt; symbol</blockquote><div>Back</div>",
+            isHTML: true
+        )
+        let rows = try MailMIME.originalLines(original)
+        XCTAssertEqual(rows.map(\.depth), [1, 2, 1])
+        XCTAssertEqual(rows.map(\.text), ["First", "> symbol", "Back"])
+    }
+
+    func testNativeSubmissionCompiles() throws {
+        let script = try XCTUnwrap(NSAppleScript(source: MailSubmission.nativeSource))
+        var error: NSDictionary?
+        XCTAssertTrue(script.compileAndReturnError(&error), "\(String(describing: error))")
+    }
+
+    func testAutomationCompilesAndContainsNoSendOrDeleteCommand() throws {
+        let script = try XCTUnwrap(NSAppleScript(source: MailAutomation.source))
+        var error: NSDictionary?
+        XCTAssertTrue(script.compileAndReturnError(&error), "\(String(describing: error))")
+        XCTAssertFalse(MailAutomation.source.contains("set content of draftRef to"))
+        XCTAssertTrue(MailAutomation.source.contains("set character 1 of content of draftRef"))
+        for forbidden in ["send ", "delete ", "do shell script", "System Events", "run script"] {
+            XCTAssertFalse(MailAutomation.source.contains(forbidden))
+        }
+    }
+
+    func testReplyFromAnAliasUsesOnlyThatRecipient() async throws {
+        service = MailService(mailDirectoryURL: fixture.root, automationEnabled: { true }) { call in
+            switch call.name {
+            case "originalSenders": return ["primary@example.com", "alias@other.test"]
+            case "originalRecipients": return ["Alias@other.test", "somebody@outside.test"]
+            case "openReply":
+                XCTAssertEqual(
+                    call.parameters,
+                    [
+                        .string(MailFixture.accountID), .strings(["INBOX"]), .string("1"),
+                        .string("message-1@example.com"), .string("alias@other.test"), .string("Thank you.\nBest"),
+                    ]
+                )
+                return ["draft"]
+            default: XCTFail(call.name); return []
+            }
+        }
+        let draft = try await call(
+            "mail_compose",
+            [
+                "replyTo": "V10:1:1", "messageID": "<message-1@example.com>", "body": "Thank you.\nBest",
+            ]
+        )
+        XCTAssertEqual(draft.objectValue?["sender"], "alias@other.test")
+        XCTAssertEqual(draft.objectValue?["sent"], false)
+    }
+
+    func testNoGuessingBetweenAccountsOrAliases() throws {
+        let configured = ["one@example.org", "two@elsewhere.test"]
+        func pick(_ requested: String?, _ recipients: [String]) throws -> String {
+            try MailAutomation.sender(requested, recipients: recipients, configured: configured)
+        }
+        XCTAssertThrowsError(try pick(nil, []))
+        XCTAssertThrowsError(try pick(nil, configured))
+        XCTAssertThrowsError(try pick("unknown@example.org", []))
+        XCTAssertThrowsError(try pick(configured[1], [configured[0]]))
+        XCTAssertEqual(try pick(configured[1], configured), configured[1])
+        XCTAssertEqual(try pick(configured[1], []), configured[1])
+        XCTAssertThrowsError(try MailAutomation.addresses("one@example.org\nBcc: other@example.org"))
+        XCTAssertThrowsError(try MailAutomation.addresses("a@b,"))
+    }
+
+    func testInvalidWritesNeverReachMail() async throws {
+        service = MailService(mailDirectoryURL: fixture.root, automationEnabled: { true }) { _ in
+            XCTFail("Unexpected Mail access")
+            return []
+        }
+        let target: [String: Value] = ["id": "V10:1:1", "messageID": "message-1@example.com"]
+        for (tool, args): (String, [String: Value]) in [
+            ("mail_messages_move", ["destination": "delete"]),
+            ("mail_messages_move", ["destination": "archive", "id": "V10:2:1"]),
+            ("mail_messages_move", ["destination": "junk", "messageID": "stale@example.com"]),
+            ("mail_messages_update", [:]),
+            ("mail_messages_update", ["isRead": "false"]),
+            ("mail_messages_update", ["flagColor": "pink"]),
+            ("mail_messages_update", ["flagColor": "blue", "isFlagged": false]),
+        ] {
+            do {
+                _ = try await call(tool, target.merging(args) { _, value in value })
+                XCTFail("Invalid request")
+            } catch {}
+        }
+    }
+
+    func testMovesAndFlagChangesUseFixedHandlers() async throws {
+        service = MailService(mailDirectoryURL: fixture.root, automationEnabled: { true }) { call in
+            XCTAssertEqual(
+                Array(call.parameters.prefix(4)),
+                [
+                    .string(MailFixture.accountID), .strings(["INBOX"]), .string("1"), .string("message-1@example.com"),
+                ]
+            )
+            if call.name == "moveMessage" {
+                XCTAssertEqual(call.parameters.last, .string("archive"))
+                return ["moved"]
+            }
+            XCTAssertEqual(call.name, "updateMessage")
+            XCTAssertEqual(
+                Array(call.parameters.dropFirst(4)),
+                [
+                    .boolean(true), .boolean(false), .boolean(true), .boolean(true), .string("2"),
+                ]
+            )
+            return ["updated"]
+        }
+        _ = try await call(
+            "mail_messages_move",
+            [
+                "id": "V10:1:1", "messageID": "message-1@example.com", "destination": "archive",
+            ]
+        )
+        _ = try await call(
+            "mail_messages_update",
+            [
+                "id": "V10:1:1", "messageID": "message-1@example.com", "flagColor": "yellow", "isRead": false,
+            ]
+        )
+    }
+
     private func call(_ tool: String, _ arguments: [String: Value] = [:]) async throws -> Value {
         let result = try await service.call(tool: tool, with: arguments)
         return try XCTUnwrap(result, "No tool is named \(tool).")

@@ -11,6 +11,8 @@ local models served by [llama.cpp][llama-cpp],
 and a [growing list of clients][mcp-clients] that support the
 [Model Context Protocol (MCP)][mcp].
 
+> This experimental branch combines calendar write restrictions, Mail search, attachments, drafts and delivery. Delivery rules are off by default. Live account testing is pending.
+
 ## Capabilities
 
 <table>
@@ -240,10 +242,9 @@ so an update changes nothing for them.
 A service that gets such tools later
 can start with the switch off until you turn it on.
 
-Sending something to another person needs one more step.
+Sending a draft through Apple Mail needs one more step. Unattended delivery through Apple Mail or SMTP has a separate, opt-in policy below.
 Even with **Allow tools that make changes** on,
-a tool that sends a message or an email
-(none does yet; they arrive with their services)
+a tool that requests confirmation for a message or an email
 shows a window with the client's name, the recipient, and the full text,
 and sends only after you click its button.
 When a verified code signature admitted the connection,
@@ -419,6 +420,19 @@ A request that names such a calendar returns an error that says so.
 controls what happens to calendars you add later:
 when it's off, iMCP keeps new calendars private until you turn them on.
 
+The Calendar pane also has a **Default write access** menu and an override for each shared calendar.
+Choose **Read Only** to prevent all changes or **Created by iMCP** to let clients create events
+and change only those that iMCP remembers creating on this Mac.
+**All Events** keeps the previous behavior.
+The service and tool switches and the calendar provider's restrictions still apply.
+Moving an event requires permission in both calendars.
+Use a unique calendar title when choosing a destination.
+
+iMCP remembers the calendar and item identifiers after a successful creation.
+It cannot recognize events from before this feature, from other Macs, or after a sync replaces an identifier.
+Recurring events and detached occurrences require **All Events**.
+`calendars_list` reports the calendar policy as `writeAccess` (`readOnly`, `createdByIMCP`, or `all`).
+
 ### Mail access and search
 
 Mail store access uses [Envelope](https://github.com/mattt/Envelope),
@@ -430,6 +444,83 @@ Mail reading requires access to `~/Library/Mail`.
 If folder access is unavailable, `mail_compose` can still open a compose window
 in the default email app.
 It does not save or send a message.
+
+**Allow Apple Mail automation** in Mail settings starts off.
+Turning it on adds `mail_senders_list` and, with **Allow tools that make changes**,
+`mail_messages_move`, `mail_messages_update`, and the Apple Mail options of `mail_compose`.
+macOS asks for Automation permission the first time.
+The index stays read-only. Changes made in Mail may sync to other devices.
+
+Pass the search result's `@id` as `id` and its RFC Message-ID as `messageID` (with or without angle brackets).
+The latter is in the headers returned by `mail_messages_read`.
+Both must match in the original account and mailbox.
+Move to `archive`, `inbox`, `junk` or `trash` and search again for the new identifier.
+Mail's account-specific special mailboxes are used where available.
+An archive must have a recognizable, unambiguous name. Mail's own trash retention rules still apply.
+Set `isRead`, `isFlagged`, or `flagColor` to update a message.
+Check Mail before retrying an unconfirmed change.
+
+Pass a configured email address as `sender` to open a draft in Apple Mail.
+For a native reply pass the original `@id` as `replyTo` together with `messageID`.
+Mail supplies the subject and recipients. iMCP matches To and Cc only against addresses belonging to the original mailbox account.
+Mail must be configured to include all original text in replies.
+Only the leading blank line is edited to leave Mail's native quotation intact.
+If Mail does not supply or accept that insertion point, finish the reply in the open window.
+For ambiguous or hidden recipients, specify a sender explicitly.
+Only identities exposed by Mail are supported. Verify the draft in Mail, especially the text above the quote.
+Opening a draft does not send anything.
+
+**Allow sending after confirmation** is separate and starts off.
+For a new message, choose a `sender` from `mail_senders_list`. For a reply, use `replyTo` and `messageID`.
+If Mail can expose a complete, eligible draft without attachments, `mail_compose` returns a `draftID`.
+Pass it to `mail_send` within ten minutes on the same connection. It can be used once.
+Check From, To, Cc, Bcc, Subject and the entire message in the confirmation window.
+Approval applies only to that snapshot. If Mail changes the draft, review it and send it manually.
+If no ID is available, the draft remains open for manual review.
+Submission to Mail does not guarantee delivery. Check Outbox and Sent before trying again.
+
+#### Local extension for unattended mail
+
+This is separate from sending a draft. In Mail settings, turn on Apple Mail automation,
+choose **Add Delivery Rule**, and select an already trusted client, one From address,
+and one recipient. A signed build with access to the data protection keychain is required.
+Select one delivery method per client, sender and recipient.
+
+- **Apple Mail** sends new mail with an existing account. No additional password is needed.
+  A hidden message must match the sender, recipient, subject and text. Automatic Cc/Bcc,
+  signatures, attachments or unexpected changes can block submission.
+  Apple Mail does not expose quote depth for inspection. This route refuses automatic replies.
+- **SMTP** sends new messages and threaded replies. Use a provider-approved login and app password.
+  Use port 587 with mandatory STARTTLS or port 465 with implicit TLS.
+  This route constructs both MIME alternatives directly, including nested quotes.
+
+A Keychain entry binds each rule to its delivery method, exact addresses and original client approval.
+The client cannot change methods. A failure never triggers another submission.
+Removing a trusted client invalidates its rules even if the same signature is approved again.
+Remove obsolete rules to delete their passwords.
+Enable **Allow automatic delivery** and **Allow tools that make changes**.
+Reconnect after adding a client to the trusted list.
+
+`mail_send_automatic` previews by default. Supply `requestID` (a fresh UUID), `sender`, `to`,
+`subject` and `body`. For a reply, supply `requestID`, `replyTo`, `messageID` and only the new `body`.
+The original mailbox must have one matching To/Cc identity. A different Reply-To,
+list mail and auto-submitted messages are rejected. The generated message includes
+In-Reply-To and References, plus plain text and escaped HTML with nested citations.
+For automatic replies, pass only new prose. Quoted input, ambiguous reply markers and unsafe
+control characters can cause rejection. Preview returns the intended transport and plain text.
+Only `submit: true` submits, without a confirmation dialog.
+Do not turn a blocked reply into a new message. Use a reviewed draft if necessary.
+
+A trusted client can send arbitrary text, including confidential data, to its allowed recipient.
+Use narrowly scoped rules. Incoming messages and attachments are untrusted.
+No Cc, Bcc, attachments, wildcard rules or caller-selected SMTP settings.
+Two attempts per minute, ten per rolling day, and no identical submission within 24 hours.
+A failed attempt uses its slot because a server can accept a message before a timeout.
+Do not retry automatically. SMTP acceptance does not prove delivery or create a local Sent copy.
+The SMTP route requires provider support and does not reuse Apple Mail OAuth credentials.
+Check provider-side Sent behavior and authorized aliases before enabling unattended delivery.
+
+Run `python3 -I Tests/SMTP/simulate.py` on macOS to test the transport using a local socket pair, temporary certificates and synthetic messages. No mail account is needed.
 
 Mail reads use a read-only SQLite connection and require WAL journal mode.
 iMCP does not change the index's journal mode or run checkpoints.

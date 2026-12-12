@@ -7,6 +7,9 @@ import SwiftUI
 struct ServiceSettingsView<Model: SettingsModel>: View {
     @ObservedObject var model: Model
     let config: ServiceConfig
+    @AppStorage(MailPolicy.enabledKey) private var automatic = false
+    @AppStorage(MailService.sendKey) private var mailSending = false
+    @AppStorage(MailService.automationKey) private var mailAutomation = false
 
     var body: some View {
         let isOn = config.binding.wrappedValue
@@ -42,6 +45,24 @@ struct ServiceSettingsView<Model: SettingsModel>: View {
 
             if config.service is CalendarService {
                 CalendarSelectionSection(model: model, isCalendarOn: isOn)
+            }
+
+            if config.service is MailService {
+                Section {
+                    Toggle("Allow Apple Mail automation", isOn: $mailAutomation)
+                        .onChange(of: mailAutomation) { model.toolListChanged() }
+                    Toggle("Allow sending after confirmation", isOn: $mailSending)
+                        .disabled(!mailAutomation)
+                        .onChange(of: mailSending) { model.toolListChanged() }
+                } footer: {
+                    Text(
+                        "List sender addresses. With changes allowed, also move messages, update flags and read status, and open drafts and replies in Mail. Sending a draft requires confirmation every time."
+                    )
+                }
+                .disabled(!isOn)
+                MailRulesView(clients: model.trustedClients, enabled: $automatic)
+                    .disabled(!isOn || !mailAutomation)
+                    .onChange(of: automatic) { model.toolListChanged() }
             }
 
             let sections = ServiceToolSections(tools: config.service.tools)
@@ -475,11 +496,23 @@ private struct CalendarSelectionSection<Model: SettingsModel>: View {
             } header: {
                 Text("Calendars")
             } footer: {
-                Text("Clients can only see and change events in the calendars that you choose.")
+                Text(
+                    "Choose what clients can change in each shared calendar. iMCP remembers events it creates on this Mac. Recurring events require access to all events."
+                )
             }
 
             Section {
                 Toggle("Show new calendars automatically", isOn: showsNewCalendars)
+                Picker(
+                    "Default write access",
+                    selection: Binding(
+                        get: { selection.defaultWriteAccess },
+                        set: {
+                            selection.defaultWriteAccess = $0
+                            store.selection = selection
+                        }
+                    )
+                ) { accessChoices }
             }
         }
         .disabled(!isCalendarOn)
@@ -491,18 +524,43 @@ private struct CalendarSelectionSection<Model: SettingsModel>: View {
     }
 
     private func calendarRow(_ calendar: CalendarAccount.Calendar) -> some View {
-        Toggle(isOn: binding(for: calendar)) {
-            HStack(spacing: 6) {
-                // A new calendar can have no color.
-                // The dot's space stays, so that every title lines up.
-                Circle()
-                    .fill(calendar.color.map { Color(cgColor: $0) } ?? .clear)
-                    .frame(width: 8, height: 8)
-                    .accessibilityHidden(true)
-                Text(calendar.title)
+        HStack {
+            Toggle(isOn: binding(for: calendar)) {
+                HStack(spacing: 6) {
+                    // A new calendar can have no color.
+                    // The dot's space stays, so that every title lines up.
+                    Circle()
+                        .fill(calendar.color.map { Color(cgColor: $0) } ?? .clear)
+                        .frame(width: 8, height: 8)
+                        .accessibilityHidden(true)
+                    Text(calendar.title)
+                }
+            }
+            if selection.isSelected(calendar.id) {
+                Picker(
+                    "Write access for \(calendar.title)",
+                    selection: Binding(
+                        get: { selection.writeAccess[calendar.id] },
+                        set: {
+                            selection.writeAccess[calendar.id] = $0
+                            store.selection = selection
+                        }
+                    )
+                ) {
+                    Text("Use Default").tag(nil as CalendarSelection.WriteAccess?)
+                    accessChoices
+                }
+                .labelsHidden()
+                .frame(width: 170)
             }
         }
         .padding(.leading, Self.calendarIndent)
+    }
+
+    @ViewBuilder private var accessChoices: some View {
+        Text("Read Only").tag(CalendarSelection.WriteAccess.readOnly)
+        Text("Created by iMCP").tag(CalendarSelection.WriteAccess.createdByIMCP)
+        Text("All Events").tag(CalendarSelection.WriteAccess.all)
     }
 
     private func toggleExpanded(_ source: String) {
