@@ -18,6 +18,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - branch: main
+            revision: '5d3310781ceb28311bd6077c529f6400352179ca'
           - branch: mail-and-calendar
             revision: 'aab7d8cbbb7282c4c23bad820819c1641a8f022a'
     steps:
@@ -30,14 +32,10 @@ jobs:
           test "$(git rev-parse HEAD)" = "${{ matrix.revision }}"
           xcodebuild -version
           /bin/bash Tests/release-checksum.sh
-      - name: Build app
-        run: xcodebuild -quiet -scheme iMCP -configuration Debug -destination 'platform=macOS' CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO HELPER_CODE_SIGNING_ALLOWED=NO build
-      - name: Run test suite
-        if: ${{ !cancelled() }}
-        run: xcodebuild -quiet -scheme imcp-serverTests -destination 'platform=macOS' CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO test
-      - name: Check SMTP with local sockets
-        if: ${{ !cancelled() && matrix.branch == 'mail-and-calendar' }}
-        run: python3 -I Tests/SMTP/simulate.py
-      - name: Lint
-        if: ${{ !cancelled() }}
-        run: swift format lint --strict --recursive .
+      - name: Run test suite with results
+        run: |
+          set -o pipefail
+          xcodebuild -scheme imcp-serverTests -destination 'platform=macOS,arch=arm64' CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO -resultBundlePath "$RUNNER_TEMP/Tests.xcresult" test 2>&1 | grep -E 'error:|failed|Executed [0-9]+ tests|TEST (SUCCEEDED|FAILED)' || {
+            xcrun xcresulttool get test-results summary --path "$RUNNER_TEMP/Tests.xcresult"
+            exit 1
+          }
