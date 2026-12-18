@@ -332,7 +332,7 @@ final class ServerController: ObservableObject {
     @AppStorage("calendarEnabled") private var calendarEnabled = false
     @AppStorage("captureEnabled") private var captureEnabled = false
     @AppStorage("contactsEnabled") private var contactsEnabled = false
-    @AppStorage("filesEnabled") private var filesEnabled = false
+    @AppStorage(FilesService.enabledKey) private var filesEnabled = false
     @AppStorage("homeEnabled") private var homeEnabled = false
     @AppStorage("locationEnabled") private var locationEnabled = false
     @AppStorage("mapsEnabled") private var mapsEnabled = true  // Default enabled
@@ -537,8 +537,6 @@ final class ServerController: ObservableObject {
                 self.finishApproval(key: key, approved: false, alwaysTrust: false)
             }
         )
-
-        NSApp.activate(ignoringOtherApps: true)
     }
 
     /// Applies a person's decision to every connection waiting on the dialog for `key`.
@@ -883,7 +881,7 @@ actor MCPConnectionManager {
         // so keep them on one line.
         self.server = MCP.Server(
             name: Bundle.main.name ?? "iMCP",
-            version: Bundle.main.shortVersionString ?? "unknown",
+            version: Bundle.main.serverVersion,
             instructions: """
                 Use iMCP for apps and data on the user's Mac: \
                 Calendar, Contacts, Location, Mail, Maps, Messages, Music, Notes, Phone, Photos, Reminders, Shortcuts, Voice Memos, Voicemail, Weather, \
@@ -921,7 +919,7 @@ actor MCPConnectionManager {
                         await self.parentManager.removeConnection(self.connectionID)
                         return nil
                     }
-                    return admission.toolCallClient(reportedName: clientInfo.reportedName)
+                    return admission.toolCallClient(for: clientInfo)
                 },
                 registerHandlers: { [weak self] client in
                     await self?.registerHandlers(client: client)
@@ -1450,6 +1448,10 @@ actor ServerNetworkManager {
         client: ToolCallClient,
         gate: ConnectionApprovalGate
     ) async {
+        let clientLabel = client.logLabel
+        let clientName = client.privateLogName
+        let loggableToolNames = LoggableToolNames(services: services)
+
         await observe(connectionID, .admitted)
         await server.onNotification(InitializedNotification.self) { [weak self] _ in
             guard await gate.isApproved else { return }
@@ -1507,10 +1509,15 @@ actor ServerNetworkManager {
                 )
             }
 
-            log.notice("Tool call received from \(connectionID): \(params.name)")
+            let toolName = loggableToolNames.label(for: params.name)
+            log.notice(
+                "Tool call received from \(connectionID), client \(clientLabel, privacy: .public) \(clientName, privacy: .private(mask: .hash)): \(toolName, privacy: .public)"
+            )
 
             guard await self.isEnabledState else {
-                log.notice("Tool call rejected: iMCP is disabled")
+                log.notice(
+                    "Tool call rejected: \(toolName, privacy: .public) for client \(clientLabel, privacy: .public) \(clientName, privacy: .private(mask: .hash)), iMCP is disabled"
+                )
                 return CallTool.Result(
                     content: [
                         .text(
@@ -1524,7 +1531,9 @@ actor ServerNetworkManager {
             }
 
             if await self.disabledTools.contains(params.name) {
-                log.notice("Tool call rejected: \(params.name) is disabled")
+                log.notice(
+                    "Tool call rejected: \(toolName, privacy: .public) for client \(clientLabel, privacy: .public) \(clientName, privacy: .private(mask: .hash)), the tool is disabled"
+                )
                 return CallTool.Result(
                     content: [
                         .text(
@@ -1544,72 +1553,29 @@ actor ServerNetworkManager {
                 if let isServiceEnabled = await self.serviceBindings[serviceId]?.wrappedValue,
                     isServiceEnabled
                 {
-                    do {
-                        guard
-                            let value = try await ToolCallContext.withCall(
-                                connectionID: connectionID,
-                                client: client,
-                                operation: {
-                                    try await service.call(
-                                        tool: params.name,
-                                        with: params.arguments ?? [:]
-                                    )
-                                }
-                            )
-                        else {
-                            continue
-                        }
-
-                        log.notice("Tool \(params.name) executed successfully for \(connectionID)")
-                        switch value {
-                        case .data(let mimeType?, let data) where mimeType.hasPrefix("audio/"):
-                            return CallTool.Result(
-                                content: [
-                                    .audio(
-                                        data: data.base64EncodedString(),
-                                        mimeType: mimeType,
-                                        annotations: nil,
-                                        _meta: nil
-                                    )
-                                ],
-                                isError: false
-                            )
-                        case .data(let mimeType?, let data) where mimeType.hasPrefix("image/"):
-                            return CallTool.Result(
-                                content: [
-                                    .image(
-                                        data: data.base64EncodedString(),
-                                        mimeType: mimeType,
-                                        annotations: nil,
-                                        _meta: nil
-                                    )
-                                ],
-                                isError: false
-                            )
-                        default:
-                            let encoder = JSONEncoder()
-                            encoder.userInfo[Ontology.DateTime.timeZoneOverrideKey] =
-                                TimeZone.current
-                            encoder.userInfo[JSONLD.omitsNestedTypesKey] = true
-                            encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-
-                            let data = try encoder.encode(value)
-                            let text = String(data: data, encoding: .utf8)!
-
-                            return CallTool.Result(
-                                content: [.text(text: text, annotations: nil, _meta: nil)],
-                                isError: false
-                            )
-                        }
-                    } catch {
-                        log.error(
-                            "Error executing tool \(params.name): \(error.localizedDescription)"
+                    guard
+                        let result = try await CallTool.Result.forToolCall(
+                            named: toolName,
+                            connectionID: connectionID,
+                            clientLabel: clientLabel,
+                            clientName: clientName,
+                            operation: {
+                                try await ToolCallContext.withCall(
+                                    connectionID: connectionID,
+                                    client: client,
+                                    operation: {
+                                        try await service.call(
+                                            tool: params.name,
+                                            with: params.arguments ?? [:]
+                                        )
+                                    }
+                                )
+                            }
                         )
-                        return CallTool.Result(
-                            content: [.text(text: "Error: \(error)", annotations: nil, _meta: nil)],
-                            isError: true
-                        )
+                    else {
+                        continue
                     }
+                    return result
                 }
             }
 
@@ -1622,7 +1588,9 @@ actor ServerNetworkManager {
                     "Tool \(params.name, privacy: .public) belongs to \(serviceId, privacy: .public), whose binding is \(state, privacy: .public)"
                 )
             }
-            log.error("Tool not found or service not enabled: \(params.name)")
+            log.error(
+                "Tool not found or service not enabled: \(toolName, privacy: .public) for client \(clientLabel, privacy: .public) \(clientName, privacy: .private(mask: .hash))"
+            )
             return CallTool.Result(
                 content: [
                     .text(text: "Tool not found or service not enabled: \(params.name)", annotations: nil, _meta: nil)
