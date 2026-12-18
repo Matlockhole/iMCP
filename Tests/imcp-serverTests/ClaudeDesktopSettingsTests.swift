@@ -105,4 +105,69 @@ final class ClaudeDesktopSettingsTests: XCTestCase {
         XCTAssertThrowsError(try update())
         XCTAssertEqual(try Data(contentsOf: url), original)
     }
+
+    func testRepairKeepsOtherServersAndEnvironmentAndUndoRestoresOriginalBytes() throws {
+        let data = Data(
+            #"{"mcpServers":{"other":{"command":"other"},"iMCP":{"command":"/old/imcp-server","env":{"A":"b"}}}}"#.utf8
+        )
+        try data.write(to: url)
+        let path = "/new/imcp-server"
+        let report = try ConnectionRepair.inspect(url, format: .standard, command: path, trusted: [])
+        XCTAssertEqual(report.state, .wrongPath)
+        let undo = try ConnectionRepair.apply(report, at: url, format: .standard, command: path)
+        let updated = try Data(contentsOf: url)
+        let expected = Data(String(decoding: data, as: UTF8.self).replacingOccurrences(of: "/old/", with: "/new/").utf8)
+        XCTAssertEqual(
+            try JSONSerialization.jsonObject(with: updated) as? NSDictionary,
+            try JSONSerialization.jsonObject(with: expected) as? NSDictionary
+        )
+        try ConnectionRepair.restore(undo)
+        XCTAssertEqual(try Data(contentsOf: url), data)
+    }
+
+    func testChangesAfterInspectionOrRepairAreNeverOverwritten() throws {
+        let path = "/new/imcp-server"
+        try Data("{}".utf8).write(to: url)
+        let report = try ConnectionRepair.inspect(url, format: .vscode, command: path, trusted: [])
+        let edit = Data(#"{"other":true}"#.utf8)
+        try edit.write(to: url)
+        XCTAssertThrowsError(try ConnectionRepair.apply(report, at: url, format: .vscode, command: path))
+        let newer = try ConnectionRepair.inspect(url, format: .vscode, command: path, trusted: [])
+        let undo = try ConnectionRepair.apply(newer, at: url, format: .vscode, command: path)
+        let config = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any]
+        let servers = config?["servers"] as? [String: [String: String]]
+        XCTAssertEqual(servers?["iMCP"]?["type"], "stdio")
+        try edit.write(to: url)
+        XCTAssertThrowsError(try ConnectionRepair.restore(undo))
+        XCTAssertEqual(try Data(contentsOf: url), edit)
+    }
+
+    func testCodexRepairIsScopedToExistingTable() throws {
+        let text = """
+            [mcp_servers.other]
+            command = "/old/imcp-server"
+            [mcp_servers.iMCP]
+            command = "/stale/imcp-server"
+            args = []
+            """
+        try Data(text.utf8).write(to: url)
+        let path = "/new/imcp-server"
+        let report = try ConnectionRepair.inspect(url, format: .codex, command: path, trusted: [])
+        _ = try ConnectionRepair.apply(report, at: url, format: .codex, command: path)
+        XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), text.replacingOccurrences(of: "/stale", with: "/new"))
+    }
+
+    func testRepairsRefuseUnrelatedCommandsAndAmbiguousFiles() throws {
+        for text in [
+            "{", #"{"mcpServers":{"imcp":{}}}"#, #"{"mcpServers":{"iMCP":{"command":"custom-wrapper"}}}"#,
+            #"{"mcpServers":{"iMCP":{"url":"https://example.org"}}}"#,
+        ] {
+            let data = Data(text.utf8)
+            try data.write(to: url)
+            let report = try ConnectionRepair.inspect(url, format: .standard, command: "app", trusted: [])
+            XCTAssertEqual(report.state, .unsupported)
+            XCTAssertThrowsError(try ConnectionRepair.apply(report, at: url, format: .standard, command: "app"))
+            XCTAssertEqual(try Data(contentsOf: url), data)
+        }
+    }
 }
