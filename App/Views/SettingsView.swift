@@ -289,211 +289,287 @@ struct GeneralSettingsView<Model: SettingsModel>: View {
     }
 }
 
+/// Group related settings for display only. Never infer identity from a reported name.
+private struct ConnectionItem: Identifiable {
+    let app: DoctorApp?
+    let clients: [ClientRecord]
+    var id: String { app.map { "app:" + $0.id } ?? "trust:" + (clients.first?.id ?? "") }
+
+    var name: String {
+        if let app { return app.rawValue }
+        guard let client = clients.first else { return "Client" }
+        if client.signature?.identifier == "com.anthropic.claude-code" { return "Claude Code" }
+        return client.displayName
+    }
+
+    var symbol: String {
+        switch app {
+        case .claude: return "sun.max.fill"
+        case .codex: return "chevron.left.forwardslash.chevron.right"
+        case .chatGPT: return "bubble.left.fill"
+        case .cursor: return "cursorarrow"
+        case .code: return "curlybraces"
+        case .lmStudio: return "cpu.fill"
+        case nil: return clients.first?.signature == nil ? "key.fill" : "terminal.fill"
+        }
+    }
+
+    var tint: Color {
+        switch app {
+        case .claude: return Color(red: 0.88, green: 0.44, blue: 0.28)
+        case .chatGPT: return .teal
+        case .codex, .code: return .blue
+        case .cursor, .lmStudio: return .purple
+        case nil: return clients.first?.signature == nil ? .indigo : .gray
+        }
+    }
+
+    @MainActor
+    static func list(_ clients: [ClientRecord], doctor: ConnectionDoctor) -> [Self] {
+        var apps = doctor.visibleApps
+        for app in DoctorApp.allCases where !apps.contains(app) {
+            if clients.contains(where: { $0.signature?.identifier == app.bundleID }) { apps.append(app) }
+        }
+        var remaining = clients
+        var rows: [Self] = []
+        for app in apps {
+            let key = doctor.reports[app.sharedConfig]?.trustedID
+            let matches = remaining.filter { client in
+                if let signature = client.signature { return signature.identifier == app.bundleID }
+                // A shared config cannot tell which of two installed apps used a key.
+                return client.id == key && apps.filter { $0.sharedConfig == app.sharedConfig }.count == 1
+            }
+            rows.append(Self(app: app, clients: matches))
+            remaining.removeAll { client in matches.contains { $0.id == client.id } }
+        }
+        return rows + remaining.map { Self(app: nil, clients: [$0]) }
+    }
+}
+
+private struct ConnectionCard<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0, content: content)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 12))
+            .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.primary.opacity(0.10), lineWidth: 1))
+    }
+}
+
+private struct ConnectionIcon: View {
+    let item: ConnectionItem
+    let url: URL?
+    let size: CGFloat
+
+    var body: some View {
+        if let url {
+            Image(nsImage: NSWorkspace.shared.icon(forFile: url.path))
+                .resizable().frame(width: size, height: size)
+        } else {
+            Image(systemName: item.symbol)
+                .font(.system(size: size * 0.48, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: size, height: size)
+                .background(item.tint.gradient, in: RoundedRectangle(cornerRadius: size * 0.23))
+                .accessibilityHidden(true)
+        }
+    }
+}
+
 struct ClientsSettingsView<Model: SettingsModel>: View {
     @ObservedObject var model: Model
     @ObservedObject private var doctor: ConnectionDoctor
     @State private var showDoctor = false
     @State private var confirmingReset = false
-    @State private var removing: ClientRecord?
     @State private var refresh = UUID()
+    @State private var manual = false
 
     init(model: Model) {
         self.model = model
         self.doctor = model.connectionDoctor
     }
 
-    private var live: Model? { model }
-
-    private var available: [DoctorApp] { doctor.visibleApps }
-
-    private var needsAttention: Bool {
-        doctor.listener != .listening || !doctor.executable
-            || doctor.reports.values.contains { $0.state != .configured }
-            || doctor.selected.count > doctor.reports.count
-            || !(live?.awaitingCredential.isEmpty ?? true)
+    private var rows: [ConnectionItem] {
+        let items = ConnectionItem.list(model.trustedClients, doctor: doctor)
+        return items.sorted { lhs, rhs in
+            func rank(_ item: ConnectionItem) -> Int {
+                if item.clients.contains(where: { client in
+                    model.progress(for: client.id).contains { $0.initialized }
+                }) { return 0 }
+                if let app = item.app, let report = doctor.reports[app.sharedConfig],
+                    report.state != .configured { return 1 }
+                return item.clients.isEmpty ? 3 : 2
+            }
+            let left = rank(lhs)
+            let right = rank(rhs)
+            return left == right ? lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending : left < right
+        }
     }
 
     private var summary: String {
-        if doctor.lastCheck == nil { return "Checking connections…" }
+        if doctor.lastCheck == nil { return "Checking server…" }
         if doctor.listener == .disabled { return "Server paused" }
-        if needsAttention { return "Review connections" }
-        return "Server ready"
+        if doctor.listener != .listening || !doctor.executable { return "Server unavailable" }
+        return "Server running"
+    }
+
+    private var header: some View {
+        let online = doctor.listener == .listening && doctor.executable
+        let active = model.sessions.values.filter { $0.initialized }.count
+        let enabled = model.computedServiceConfigs.filter { $0.binding.wrappedValue }.count
+        let sessions = active == 1 ? "1 active session" : "\(active) active sessions"
+        return HStack(spacing: 12) {
+            Image(systemName: online ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                .font(.system(size: 26)).foregroundStyle(online ? Color.green : Color.orange)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(summary).font(.system(size: 16, weight: .semibold))
+                Text("\(sessions) · \(enabled) services on").font(.callout).foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button {
+                showDoctor = true
+                refresh = UUID()
+            } label: {
+                Label("Connection Doctor", systemImage: "stethoscope")
+            }
+        }
+    }
+
+    private var addMenu: some View {
+        Menu {
+            if doctor.selected[.claude] == nil {
+                Button("Set Up Claude Desktop…") {
+                    ClaudeDesktop.showConfigurationPanel()
+                    refresh = UUID()
+                }
+                Divider()
+            }
+            Section("Select a configuration") {
+                ForEach(DoctorApp.allCases) { app in
+                    Button(app.rawValue + "…") {
+                        doctor.select(app)
+                        refresh = UUID()
+                    }
+                }
+            }
+            Divider()
+            Button("Other MCP Client…") { manual = true }
+        } label: {
+            Label("Add App", systemImage: "plus")
+        }
+        .fixedSize()
+        .disabled(doctor.writing)
     }
 
     var body: some View {
-        Form {
-            if let live {
-                Section {
-                    HStack(spacing: 12) {
-                        Image(systemName: needsAttention ? "stethoscope" : "checkmark.circle.fill")
-                            .font(.system(size: 28, weight: .medium))
-                            .foregroundStyle(needsAttention ? Color.orange : Color.green)
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(summary).font(.headline)
-                            let active = live.sessions.values.filter { $0.initialized }.count
-                            let enabled = model.computedServiceConfigs.filter { $0.binding.wrappedValue }.count
-                            Text("\(active) initialized · \(enabled) services on")
-                                .font(.callout).foregroundStyle(.secondary)
-                        }
+        let items = rows
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                header
+                ConnectionNotices(server: model, doctor: doctor)
+                VStack(spacing: 8) {
+                    HStack {
+                        Text("Apps").font(.headline)
                         Spacer()
-                        Button("Connection Doctor") {
-                            showDoctor = true
-                            refresh = UUID()
+                        addMenu
+                    }
+                    ConnectionCard {
+                        if items.isEmpty {
+                            Text("Choose Add App to connect your first client.")
+                                .foregroundStyle(.secondary).padding(14)
                         }
-                    }
-                    .padding(.vertical, 6)
-                    if live.recentRequests.count >= 3 {
-                        TimelineView(.periodic(from: .now, by: 5)) { context in
-                            let count = live.recentRequests.filter { context.date.timeIntervalSince($0) < 30 }.count
-                            if count >= 3 {
-                                Label("Repeated requests. Finish setup before retrying.", systemImage: "clock")
-                                    .foregroundStyle(.orange)
-                            }
-                        }
-                    }
-                    if live.hasPendingSetup {
-                        LabeledContent("Credential setup", value: "\(live.waitingRequests) requests waiting")
-                        Button("Continue Setup") { live.showPendingSetup() }
-                    }
-                    if let note = doctor.note {
-                        HStack {
-                            Text(note).font(.callout)
-                            Spacer()
-                            Button("Dismiss") { doctor.note = nil }.buttonStyle(.link)
+                        ForEach(items) { item in
+                            if item.id != items.first?.id { Divider().padding(.leading, 56) }
+                            ConnectionRow(item: item, server: model, doctor: doctor)
                         }
                     }
                 }
+                options
             }
-
-            if !model.trustedClients.isEmpty {
-                Section("My Connections") {
-                    ForEach(model.trustedClients) { client in
-                        DisclosureGroup {
-                            if let signature = client.signature {
-                                Text(signature.publisher ?? "Team \(signature.team)")
-                            }
-                            Text("Trusted since \(client.issuedAt.formatted())")
-                            if let date = live?.lastAuthentication[client.id] {
-                                Text("Last automatic approval: \(date.formatted())")
-                            }
-                            if let live {
-                                SessionChecks(items: live.progress(for: client.id))
-                            }
-                            Button("Remove Trust…", role: .destructive) { removing = client }
-                        } label: {
-                            trustedRow(client)
-                        }
-                    }
-                }
-            }
-
-            if let live {
-                if !available.isEmpty {
-                    Section("Apps & Settings") {
-                        ForEach(available) { app in
-                            AppConnectionRow(app: app, server: live, doctor: doctor)
-                        }
-                    }
-                }
-                Section("Connect another app") {
-                    Menu("Choose an app…") {
-                        ForEach(DoctorApp.allCases) { app in
-                            Button(app.rawValue) {
-                                doctor.select(app)
-                                refresh = UUID()
-                            }
-                        }
-                    }
-                    .disabled(doctor.writing)
-                    if doctor.selected[.claude] == nil {
-                        Button("Set Up Claude Desktop…") {
-                            ClaudeDesktop.showConfigurationPanel()
-                            refresh = UUID()
-                        }
-                    }
-                    DisclosureGroup("Manual setup and command line") {
-                        Text("Use this command as the local MCP server in your client. Restart the connection and approve it here.")
-                        CopyLine(value: model.serverCommand)
-                        Text("Codex and ChatGPT share a configuration. Register iMCP only once.")
-                        CopyLine(value: "codex mcp add iMCP -- " + shellPath)
-                        Text("Claude Code")
-                        CopyLine(value: "claude mcp add --scope user iMCP -- " + shellPath)
-                    }
-                }
-            }
-
-            if !model.legacyTrustedClientNames.isEmpty {
-                Section("Approve again") {
-                    ForEach(model.legacyTrustedClientNames, id: \.self) { name in
-                        LabeledContent(name) {
-                            Button("Remove") { model.removeLegacyTrustedClient(name) }
-                        }
-                    }
-                }
-            }
-            if !model.trustedClients.isEmpty || !model.legacyTrustedClientNames.isEmpty {
-                Section {
-                    DisclosureGroup("Advanced") {
-                        Text("Removing trust closes its sessions. Other trusted entries can still authorize connections.")
-                        Button("Remove All Trust…", role: .destructive) { confirmingReset = true }
-                    }
-                }
-            }
+            .padding(20)
         }
-        .formStyle(.grouped)
         .navigationTitle("Connections")
-        .task(id: refresh) {
-            if let live { await doctor.check(live) }
-        }
-        .onChange(of: live?.serverStatus) { refresh = UUID() }
+        .task(id: refresh) { await doctor.check(model) }
+        .onChange(of: model.serverStatus) { refresh = UUID() }
         .onChange(of: model.trustedClients.map(\.id)) { refresh = UUID() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             refresh = UUID()
         }
-        .sheet(isPresented: $showDoctor) {
-            if let live { DoctorSheet(server: live, doctor: doctor) }
-        }
+        .sheet(isPresented: $showDoctor) { DoctorSheet(server: model, doctor: doctor) }
         .alert("Remove All Trusted Clients?", isPresented: $confirmingReset) {
             Button("Remove All", role: .destructive) { model.resetTrustedClients() }
             Button("Cancel", role: .cancel) {}
         }
-        .alert("Remove Trust?", isPresented: Binding(
-            get: { removing != nil },
-            set: { if !$0 { removing = nil } }
-        ), presenting: removing) { client in
-            Button("Remove", role: .destructive) { model.removeTrustedClient(client) }
-            Button("Cancel", role: .cancel) {}
-        } message: { client in
-            Text("Sessions authorized by \(client.displayName) will close.")
+    }
+
+    private var options: some View {
+        ConnectionCard {
+            VStack(alignment: .leading, spacing: 10) {
+                DisclosureGroup("Manual setup and command line", isExpanded: $manual) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Use this command in your client, then reconnect.")
+                        CopyLine(value: model.serverCommand)
+                        Text("Codex and ChatGPT share a configuration. Register iMCP once.")
+                        CopyLine(value: "codex mcp add iMCP -- " + shellPath)
+                        Text("Claude Code")
+                        CopyLine(value: "claude mcp add --scope user iMCP -- " + shellPath)
+                    }.padding(.top, 8)
+                }
+                if !model.trustedClients.isEmpty || !model.legacyTrustedClientNames.isEmpty {
+                    Divider()
+                    DisclosureGroup("Manage trust") {
+                        VStack(alignment: .leading, spacing: 8) {
+                            ForEach(model.legacyTrustedClientNames, id: \.self) { name in
+                                LabeledContent("Approve again: \(name)") {
+                                    Button("Remove") { model.removeLegacyTrustedClient(name) }
+                                }
+                            }
+                            Text("Removing trust closes its sessions. Other trusted entries can still authorize connections.")
+                            Button("Remove All Trust…", role: .destructive) { confirmingReset = true }
+                        }.padding(.top, 8)
+                    }
+                }
+            }
+            .padding(12)
         }
     }
 
     private var shellPath: String {
         "'" + model.serverCommand.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
+}
 
-    private func trustedRow(_ client: ClientRecord) -> some View {
-        let sessions = live?.progress(for: client.id) ?? []
-        let ready = sessions.contains { $0.initialized }
-        let waiting = live?.awaitingCredential.contains(client.id) == true
-        let status = waiting ? "Awaiting key" : ready ? "Connected" : sessions.isEmpty ? "Idle" : "Initializing"
-        let color: Color = waiting ? .orange : ready ? .green : .secondary
-        return HStack(spacing: 10) {
-            Image(systemName: client.signature == nil ? "key.fill" : "checkmark.shield.fill")
-                .foregroundStyle(Color.accentColor)
-                .frame(width: 32, height: 32)
-                .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 9))
-            VStack(alignment: .leading, spacing: 2) {
-                Text(client.displayName).fontWeight(.medium).lineLimit(1)
-                Text(client.signature == nil ? "Credential · reported name" : "Verified signature")
-                    .font(.caption).foregroundStyle(.secondary)
+private struct ConnectionNotices<Model: SettingsModel>: View {
+    @ObservedObject var server: Model
+    @ObservedObject var doctor: ConnectionDoctor
+
+    var body: some View {
+        if let note = doctor.note {
+            HStack {
+                Text(note).font(.callout)
+                Spacer()
+                Button("Dismiss") { doctor.note = nil }.buttonStyle(.link)
             }
-            Spacer()
-            Text(status).font(.callout).foregroundStyle(color)
-                .padding(.horizontal, 8).padding(.vertical, 3)
-                .background(color.opacity(0.10), in: Capsule())
         }
-        .padding(.vertical, 3)
+        if server.hasPendingSetup {
+            HStack {
+                Text("Credential setup · \(server.waitingRequests) waiting")
+                Spacer()
+                Button("Continue Setup") { server.showPendingSetup() }
+            }
+        } else if server.waitingRequests > 0 {
+            Text("Waiting for approval: \(server.waitingRequests)")
+        }
+        if server.recentRequests.count >= 3 {
+            TimelineView(.periodic(from: .now, by: 5)) { context in
+                let count = server.recentRequests.filter { context.date.timeIntervalSince($0) < 30 }.count
+                if count >= 3 {
+                    Label("Repeated requests. Finish setup before retrying.", systemImage: "clock")
+                        .foregroundStyle(.orange)
+                }
+            }
+        }
     }
 }
 
@@ -548,11 +624,157 @@ private struct SessionChecks: View {
     }
 }
 
-private struct AppConnectionRow<Model: SettingsModel>: View {
+private struct ConnectionRow<Model: SettingsModel>: View {
+    let item: ConnectionItem
+    @ObservedObject var server: Model
+    @ObservedObject var doctor: ConnectionDoctor
+    var diagnostic = false
+    @State private var expanded = false
+    @State private var removing: ClientRecord?
+
+    private var report: ConnectionRepair.Report? {
+        guard let app = item.app else { return nil }
+        return doctor.reports[app.sharedConfig]
+    }
+
+    private var sessions: [SessionProgress] {
+        item.clients.flatMap { server.progress(for: $0.id) }
+    }
+
+    private var connected: Bool { sessions.contains { $0.initialized } }
+    private var pending: Bool { item.clients.contains { server.awaitingCredential.contains($0.id) } }
+    private var subtitle: String {
+        switch report?.state {
+        case .wrongPath: return "Server path changed"
+        case .missing: return "iMCP is missing from settings"
+        case .unknownKey: return "Unrecognized credential"
+        case .unsupported: return "Check configuration format"
+        default: break
+        }
+        if pending { return "Waiting for first key use" }
+        if let app = item.app, report == nil, doctor.selected[app.sharedConfig] != nil {
+            return "Settings unavailable"
+        }
+        if diagnostic && report != nil { return report?.trustedID == nil ? "Server path matches" : "Path and key match" }
+        if item.clients.count > 1 { return "\(item.clients.count) trusted entries" }
+        if let client = item.clients.first {
+            if let signature = client.signature { return signature.publisher ?? "Verified signature" }
+            return "Credential · reported name"
+        }
+        return report == nil ? "Select settings to check" : "Server path matches"
+    }
+
+    private var issue: Bool {
+        if let report { return report.state != .configured }
+        guard let app = item.app else { return false }
+        return doctor.selected[app.sharedConfig] != nil
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                Button {
+                    expanded.toggle()
+                } label: {
+                    HStack(spacing: 10) {
+                        ConnectionIcon(item: item, url: item.app.flatMap { doctor.installed[$0] }, size: diagnostic ? 28 : 34)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(item.name).fontWeight(.semibold).lineLimit(1)
+                            Text(subtitle).font(.callout)
+                                .foregroundStyle(issue || pending ? Color.orange : Color.secondary)
+                                .lineLimit(2)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityHint("Show or hide details")
+                action
+                Button { expanded.toggle() } label: {
+                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                        .font(.caption.bold()).foregroundStyle(.secondary).frame(width: 14, height: 22)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(expanded ? "Hide details" : "Show details")
+            }
+            if expanded {
+                Divider()
+                ForEach(item.clients) { client in
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(client.displayName).font(.callout.monospaced()).textSelection(.enabled)
+                        if let signature = client.signature {
+                            Text("Verified signature · Team \(signature.team)")
+                        }
+                        Text("Trusted since \(client.issuedAt.formatted())")
+                        if let date = server.lastAuthentication[client.id] {
+                            Text("Last automatic approval: \(date.formatted())")
+                        }
+                        SessionChecks(items: server.progress(for: client.id))
+                        Button("Remove Trust…", role: .destructive) { removing = client }
+                    }.font(.callout)
+                }
+                if let app = item.app {
+                    AppSettingsDetails(app: app, server: server, doctor: doctor)
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, diagnostic ? 8 : 10)
+        .alert("Remove Trust?", isPresented: Binding(
+            get: { removing != nil },
+            set: { if !$0 { removing = nil } }
+        ), presenting: removing) { client in
+            Button("Remove", role: .destructive) { server.removeTrustedClient(client) }
+            Button("Cancel", role: .cancel) {}
+        } message: { client in
+            Text("Sessions authorized by \(client.displayName) will close.")
+        }
+    }
+
+    @ViewBuilder private var action: some View {
+        if let app = item.app, report?.state == .wrongPath || report?.state == .missing {
+            Button(report?.state == .wrongPath ? "Fix Path" : "Add iMCP") {
+                Task { await doctor.change(app, server: server, undo: false) }
+            }
+            .buttonStyle(.borderedProminent)
+            .help("Update the iMCP command in \(doctor.selected[app.sharedConfig]?.path ?? app.relativePath). Undo is available in this session.")
+            .disabled(doctor.writing || doctor.checking || !doctor.executable)
+        } else if let app = item.app, let backup = doctor.backups[app.sharedConfig],
+            backup.url == doctor.selected[app.sharedConfig], backup.revision == report?.revision {
+            Button("Undo Repair") {
+                Task { await doctor.change(app, server: server, undo: true) }
+            }.disabled(doctor.writing || doctor.checking)
+        } else if issue {
+            Button("Review") { expanded = true }
+        } else if pending && server.hasPendingSetup {
+            Button("Finish Setup") { server.showPendingSetup() }
+        } else if let app = item.app, report == nil, diagnostic || item.clients.isEmpty {
+            Button("Choose File…") {
+                doctor.select(app)
+                Task { await doctor.check(server) }
+            }.disabled(doctor.writing)
+        } else if diagnostic {
+            Image(systemName: "checkmark.circle.fill").foregroundStyle(.green).accessibilityLabel("Passed")
+        } else {
+            let state = pending ? "Awaiting key" : connected ? "Connected" : !sessions.isEmpty ? "Starting" :
+                item.clients.isEmpty ? "Configured" : "Idle"
+            let tint: Color = pending ? .orange : connected ? .green : .secondary
+            HStack(spacing: 5) {
+                Circle().fill(tint).frame(width: 6, height: 6)
+                Text(state).font(.caption.weight(.medium))
+            }
+            .foregroundStyle(tint)
+            .padding(.horizontal, 9).padding(.vertical, 4)
+            .background(tint.opacity(0.10), in: Capsule())
+        }
+    }
+}
+
+private struct AppSettingsDetails<Model: SettingsModel>: View {
     let app: DoctorApp
     @ObservedObject var server: Model
     @ObservedObject var doctor: ConnectionDoctor
-    @State private var expanded = false
     @State private var confirmReset = false
 
     private var key: DoctorApp { app.sharedConfig }
@@ -570,7 +792,7 @@ private struct AppConnectionRow<Model: SettingsModel>: View {
     }
 
     var body: some View {
-        DisclosureGroup(isExpanded: $expanded) {
+        VStack(alignment: .leading, spacing: 7) {
             DoctorCheck(title: doctor.installed[app] == nil ? "App not detected" : "App detected",
                         passed: doctor.installed[app] == nil ? nil : true)
             Text(doctor.selected[key]?.path ?? "~/" + app.relativePath)
@@ -610,49 +832,11 @@ private struct AppConnectionRow<Model: SettingsModel>: View {
             if report?.state == .missing || report?.state == .wrongPath {
                 Text("Only the iMCP server command will be set. JSON formatting may change. Undo is available until iMCP quits, unless the file changes again.")
             }
-            controls
-        } label: {
-            HStack(spacing: 10) {
-                if let url = doctor.installed[app] {
-                    Image(nsImage: NSWorkspace.shared.icon(forFile: url.path))
-                        .resizable().frame(width: 34, height: 34)
-                } else {
-                    Image(systemName: "app.dashed").frame(width: 34, height: 34)
-                }
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(app.rawValue).fontWeight(.medium)
-                    Text(status).font(.caption).foregroundStyle(.secondary)
-                }
-                Spacer()
-                if let report, report.state != .configured {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange).accessibilityLabel("Needs attention")
-                }
-            }
-            .padding(.vertical, 3)
-        }
-    }
-
-    private var controls: some View {
-        HStack {
             Button(doctor.selected[key] == nil ? "Choose Settings…" : "Change File…") {
                 doctor.select(app)
                 Task { await doctor.check(server) }
-            }
-            if doctor.backups[key]?.url == doctor.selected[key], doctor.backups[key] != nil {
-                Button("Undo Repair") {
-                    Task { await doctor.change(app, server: server, undo: true) }
-                }
-            }
-            if report?.state == .missing || report?.state == .wrongPath {
-                Button(report?.state == .missing ? "Add iMCP" : "Fix Path") {
-                    Task { await doctor.change(app, server: server, undo: false) }
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(!doctor.executable)
-            }
-        }
-        .disabled(doctor.writing || doctor.checking)
+            }.disabled(doctor.writing || doctor.checking)
+        }.font(.callout)
     }
 }
 
@@ -671,14 +855,56 @@ struct DoctorSheet<Model: SettingsModel>: View {
         }
     }
 
+    private var apps: [ConnectionItem] {
+        let items = ConnectionItem.list(server.trustedClients, doctor: doctor)
+            .filter { item in item.app.map { doctor.visibleApps.contains($0) } ?? false }
+        return items.sorted { lhs, rhs in
+            func score(_ item: ConnectionItem) -> Int {
+                guard let app = item.app, let report = doctor.reports[app.sharedConfig] else { return 1 }
+                return report.state == .configured ? 2 : 0
+            }
+            return score(lhs) < score(rhs)
+        }
+    }
+
+    private var checks: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            DoctorCheck(title: doctor.executable ? "Server executable available" : "Server executable unavailable",
+                        passed: doctor.lastCheck == nil ? nil : doctor.executable)
+            HStack {
+                DoctorCheck(title: listenerLabel, passed: doctor.listener.map { $0 == .listening })
+                Spacer()
+                if doctor.listener == .unavailable {
+                    Button("Retry") {
+                        Task {
+                            await server.retryListener()
+                            await doctor.check(server)
+                        }
+                    }
+                }
+            }
+            Divider()
+            SessionChecks(items: Array(server.sessions.values))
+            if let date = server.lastUnknownCredential {
+                Text("Last unrecognized credential: \(date.formatted())").foregroundStyle(.secondary)
+            }
+        }
+        .padding(12)
+    }
+
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                Image(systemName: "stethoscope").font(.title).foregroundStyle(Color.accentColor)
-                VStack(alignment: .leading) {
-                    Text("Connection Doctor").font(.title2.bold())
+            HStack(spacing: 11) {
+                Image(systemName: "stethoscope")
+                    .font(.system(size: 21, weight: .medium))
+                    .foregroundStyle(.white)
+                    .frame(width: 36, height: 36)
+                    .background(Color.accentColor.gradient, in: RoundedRectangle(cornerRadius: 10))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Connection Doctor").font(.title3.bold())
                     if let date = doctor.lastCheck {
-                        Text("Checked \(date.formatted())").font(.caption).foregroundStyle(.secondary)
+                        Text("Checked \(date.formatted(date: .omitted, time: .shortened))")
+                            .font(.callout).foregroundStyle(.secondary)
                     }
                 }
                 Spacer()
@@ -688,59 +914,39 @@ struct DoctorSheet<Model: SettingsModel>: View {
                 Button("Run Checks") { Task { await doctor.check(server) } }
                     .disabled(doctor.checking || doctor.writing)
             }
-            .padding(20)
+            .padding(.horizontal, 18).padding(.vertical, 14)
             Divider()
-            Form {
-                Section("This Mac") {
-                    DoctorCheck(title: doctor.executable ? "Server executable available" : "Server executable unavailable",
-                                passed: doctor.lastCheck == nil ? nil : doctor.executable)
-                    HStack {
-                        DoctorCheck(title: listenerLabel, passed: doctor.listener.map { $0 == .listening })
-                        Spacer()
-                        if doctor.listener == .unavailable {
-                            Button("Retry") {
-                                Task {
-                                    await server.retryListener()
-                                    await doctor.check(server)
-                                }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    ConnectionNotices(server: server, doctor: doctor)
+                    VStack(alignment: .leading, spacing: 7) {
+                        Text("App settings").font(.headline)
+                        let items = apps
+                        ConnectionCard {
+                            if items.isEmpty {
+                                Text("Choose Add App in Connections to select a configuration.").padding(12)
+                            }
+                            ForEach(items) { item in
+                                if item.id != items.first?.id { Divider().padding(.leading, 50) }
+                                ConnectionRow(item: item, server: server, doctor: doctor, diagnostic: true)
                             }
                         }
                     }
-                    if let note = doctor.note { Text(note) }
-                    if server.waitingRequests > 0 {
-                        Text("Waiting for approval: \(server.waitingRequests)")
-                    }
-                    TimelineView(.periodic(from: .now, by: 5)) { context in
-                        let count = server.recentRequests.filter { context.date.timeIntervalSince($0) < 30 }.count
-                        if count >= 3 {
-                            DoctorCheck(title: "\(count) approval requests in 30 seconds. Check for retries or parallel clients.", passed: false)
-                        }
-                    }
-                    if let date = server.lastUnknownCredential {
-                        Text("Last unrecognized credential: \(date.formatted())").foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 7) {
+                        Text("Server and sessions").font(.headline)
+                        ConnectionCard { checks }
                     }
                 }
-                Section("Live sessions") {
-                    SessionChecks(items: Array(server.sessions.values))
-                }
-                Section("App settings") {
-                    ForEach(doctor.visibleApps) { app in
-                        AppConnectionRow(app: app, server: server, doctor: doctor)
-                    }
-                    if doctor.installed.isEmpty && doctor.selected.isEmpty {
-                        Text("No supported app detected. Choose an app in Connections to select its settings.")
-                    }
-                }
+                .padding(.horizontal, 18).padding(.vertical, 14)
             }
-            .formStyle(.grouped)
             Divider()
             HStack {
-                Text("Checks never call tools or edit settings.").font(.caption).foregroundStyle(.secondary)
+                Text("Run Checks is read-only.").font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
             }
-            .padding(16)
+            .padding(.horizontal, 18).padding(.vertical, 12)
         }
-        .frame(width: 500, height: 520)
+        .frame(width: 462, height: 466)
     }
 }

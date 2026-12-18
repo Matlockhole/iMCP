@@ -53,7 +53,7 @@
             Capture(name: "connection-doctor") { model in
                 let sheet = DoctorSheet(server: model, doctor: model.connectionDoctor)
                 let window = NSWindow(contentViewController: NSHostingController(rootView: sheet))
-                window.title = "Connection Doctor"
+                window.title = "Connections"
                 window.isReleasedWhenClosed = false
                 return window
             },
@@ -196,7 +196,7 @@
                 let window = NSWindow(contentViewController: controller)
                 window.styleMask = [.titled, .closable, .resizable, .fullSizeContentView]
                 window.toolbarStyle = .unified
-                if name == "settings-clients" { window.setContentSize(NSSize(width: 715, height: 810)) }
+                if name == "settings-clients" { window.setContentSize(NSSize(width: 715, height: 562)) }
                 window.title = title
                 window.isReleasedWhenClosed = false
                 return window
