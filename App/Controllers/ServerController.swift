@@ -262,6 +262,10 @@ enum ServiceRegistry {
     }
 }
 
+enum ListenerHealth: Sendable, Equatable {
+    case disabled, stopped, unavailable, listening
+}
+
 @MainActor
 final class ServerController: ObservableObject {
     @Published var serverStatus: String = "Starting..."
@@ -274,6 +278,25 @@ final class ServerController: ObservableObject {
     private let approvalWindowController = ConnectionApprovalWindowController()
 
     private let networkManager = ServerNetworkManager()
+    private var setupWindow: CredentialSetupWindow?
+    @Published private(set) var awaitingCredential: Set<String> = []
+    @Published private(set) var lastAuthentication: [String: Date] = [:]
+    @Published private(set) var lastUnknownCredential: Date?
+    @Published private(set) var waitingRequests = 0
+
+    func sessionCount(for id: String) -> Int {
+        credentialSessions.connections[id]?.count ?? 0
+    }
+
+    func listenerHealth() async -> ListenerHealth {
+        await networkManager.listenerHealth()
+    }
+
+    var hasPendingSetup: Bool { setupWindow != nil }
+
+    func showPendingSetup() {
+        setupWindow?.showExisting()
+    }
 
     // MARK: - AppStorage for Service Enablement States
     @AppStorage("calendarEnabled") private var calendarEnabled = false
@@ -364,6 +387,13 @@ final class ServerController: ObservableObject {
             log.error("Failed to remove trusted client: \(String(describing: error), privacy: .public)")
         }
         closeConnections(removal.connections)
+        if removal.error == nil {
+            awaitingCredential.remove(record.id)
+            lastAuthentication[record.id] = nil
+            if setupWindow?.recordID == record.id {
+                setupWindow?.close()
+            }
+        }
     }
 
     func removeLegacyTrustedClient(_ name: String) {
@@ -379,6 +409,11 @@ final class ServerController: ObservableObject {
             log.error("Failed to remove trusted clients: \(String(describing: error), privacy: .public)")
         }
         closeConnections(removal.connections)
+        if removal.error == nil {
+            awaitingCredential.removeAll()
+            lastAuthentication.removeAll()
+            setupWindow?.close()
+        }
     }
 
     /// Closes connections whose credential or trusted signature was removed.
@@ -478,17 +513,25 @@ final class ServerController: ObservableObject {
 
     /// Applies a person's decision to every connection waiting on the dialog for `key`.
     private func finishApproval(key: String, approved: Bool, alwaysTrust: Bool) {
+        guard approvals.entries.contains(where: { $0.key == key && $0.isShown }) else { return }
+        if approved && alwaysTrust {
+            approvals.pausePresentation()
+        }
         let resolution = approvals.resolve(key: key, approved: approved, now: .now)
         // The request expired or its connections closed while the dialog was open.
         guard let entry = resolution.removed.first else { return }
         let request = entry.request
 
-        var newCredential: String?
+        waitingRequests = approvals.waitingCount
+        var newCredential: (value: String, id: String)?
         if approved && alwaysTrust {
             objectWillChange.send()
             do {
                 let trust = try credentials.alwaysTrust(request)
-                newCredential = trust.credential
+                if let value = trust.credential {
+                    newCredential = (value, trust.record.id)
+                    awaitingCredential.insert(trust.record.id)
+                }
                 // Removing the trusted client closes the connections that it was trusted for.
                 for case let (connectionID as UUID, _) in entry.waiters {
                     credentialSessions.add(connectionID, credentialID: trust.record.id)
@@ -518,18 +561,34 @@ final class ServerController: ObservableObject {
         for (_, waiter) in entry.waiters {
             approved ? waiter.approve(request.admission) : waiter.deny()
         }
-        resolution.promoted.forEach(presentApproval)
-
         if let newCredential {
-            Task { @MainActor in
-                self.showNewCredential(newCredential, clientName: request.claimedName)
+            let window = CredentialSetupWindow(
+                credential: newCredential.value,
+                recordID: newCredential.id,
+                clientName: request.claimedName
+            ) { [weak self] in
+                self?.objectWillChange.send()
+                self?.setupWindow = nil
+                self?.resumeApprovals()
             }
+            setupWindow = window
+            window.show()
+        } else if approvals.presentationPaused {
+            resumeApprovals()
+        } else {
+            resolution.promoted.forEach(presentApproval)
         }
+    }
+
+    private func resumeApprovals() {
+        expireApprovals()
+        approvals.resumePresentation().forEach(presentApproval)
     }
 
     /// Denies requests that waited too long, and closes their dialogs.
     private func expireApprovals() {
         let resolution = approvals.expire(now: .now)
+        waitingRequests = approvals.waitingCount
         for entry in resolution.removed {
             log.notice("Approval request for client \(entry.request.displayName) expired")
             approvalWindowController.closeWindow(for: entry.key)
@@ -542,6 +601,7 @@ final class ServerController: ObservableObject {
 
     /// Releases what the app holds for a connection that closed.
     private func connectionClosed(_ connectionID: UUID) {
+        objectWillChange.send()
         credentialSessions.remove(connectionID)
         cancelApproval(for: connectionID)
         PhotosService.removeReferenceFiles(for: connectionID)
@@ -551,6 +611,7 @@ final class ServerController: ObservableObject {
     func cancelApproval(for connectionID: UUID) {
         let (waiter, resolution) = approvals.cancel(id: connectionID)
         waiter?.deny()
+        waitingRequests = approvals.waitingCount
         for entry in resolution.removed {
             approvalWindowController.closeWindow(for: entry.key)
         }
@@ -685,6 +746,13 @@ final class ServerController: ObservableObject {
                 "Client \(record.displayName) presented a trusted \(record.signature == nil ? "credential" : "signature"), auto-approving"
             )
             credentialSessions.add(connectionID, credentialID: record.id)
+            lastAuthentication[record.id] = Date()
+            if credentials.record(for: credential)?.id == record.id {
+                awaitingCredential.remove(record.id)
+                if setupWindow?.recordID == record.id {
+                    setupWindow?.confirm()
+                }
+            }
             approve(record.admission)
 
             // Notify the user on auto-approved connections.
@@ -700,6 +768,7 @@ final class ServerController: ObservableObject {
         }
 
         if request.hasUnrecognizedCredential {
+            lastUnknownCredential = Date()
             log.notice("Client \(clientName) presented a credential that iMCP didn't issue or revoked")
         }
 
@@ -713,6 +782,7 @@ final class ServerController: ObservableObject {
             waiter: ApprovalWaiter(approve: approve, deny: deny),
             now: .now
         )
+        waitingRequests = approvals.waitingCount
         switch admission {
         case .show(let deadline):
             scheduleExpiry(at: deadline)
@@ -730,39 +800,6 @@ final class ServerController: ObservableObject {
         case .rejected(.tooManyWaiting):
             log.notice("Denied client \(clientName): too many connections are waiting for approval")
             deny()
-        }
-    }
-
-    /// Shows a credential that iMCP just issued, so that the person can add it to the client.
-    /// iMCP stores only the credential's hash, so this is the only time it can be shown.
-    private func showNewCredential(_ credential: String, clientName: String) {
-        let alert = NSAlert()
-        alert.messageText = "Add a Credential to \(clientName)"
-        alert.informativeText = """
-            To connect without approval next time, \
-            add this environment variable to the iMCP server in the client's MCP settings. \
-            iMCP doesn't keep a copy of the value.
-            """
-
-        let field = NSTextField(
-            wrappingLabelWithString: "\(ClientCredential.environmentVariable)=\(credential)"
-        )
-        field.isSelectable = true
-        field.font = .monospacedSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
-        field.preferredMaxLayoutWidth = 300
-        field.frame.size = field.fittingSize
-        alert.accessoryView = field
-
-        alert.addButton(withTitle: "Copy Value")
-        alert.addButton(withTitle: "Done")
-
-        NSApp.activate(ignoringOtherApps: true)
-        if alert.runModal() == .alertFirstButtonReturn {
-            // Keep the credential off other devices and out of clipboard history.
-            let pasteboard = NSPasteboard.general
-            pasteboard.prepareForNewContents(with: .currentHostOnly)
-            pasteboard.setString(credential, forType: .string)
-            pasteboard.setString("", forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
         }
     }
 
@@ -1018,6 +1055,12 @@ actor ServerNetworkManager {
     private var serviceBindings: [String: Binding<Bool>] = [:]
     private var disabledTools: Set<String> = []
     private var disabledToolsLastGeneration = -1
+
+    func listenerHealth() -> ListenerHealth {
+        guard isEnabledState else { return .disabled }
+        guard isRunningState else { return .stopped }
+        return listener?.isAtPath == true ? .listening : .unavailable
+    }
 
     func isRunning() -> Bool {
         isRunningState

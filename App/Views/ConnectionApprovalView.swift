@@ -145,13 +145,13 @@ class ConnectionApprovalWindowController: NSObject, NSWindowDelegate {
             enabledServiceNames: enabledServiceNames,
             onApprove: { [weak self] alwaysTrust in
                 self?.denyHandlers.removeValue(forKey: id)
-                onApprove(alwaysTrust)
                 self?.closeWindow(for: id)
+                onApprove(alwaysTrust)
             },
             onDeny: { [weak self] in
                 self?.denyHandlers.removeValue(forKey: id)
-                onDeny()
                 self?.closeWindow(for: id)
+                onDeny()
             }
         )
 
@@ -282,3 +282,102 @@ class ConnectionApprovalWindowController: NSObject, NSWindowDelegate {
         )
     }
 #endif
+
+/// Keep the credential in this window only, until closed or verified by a new connection.
+@MainActor
+final class CredentialSetupWindow: NSObject, NSWindowDelegate, ObservableObject {
+    let recordID: String
+    let clientName: String
+    private var credential: String?
+    private var window: NSWindow?
+    private let onClose: () -> Void
+    @Published private(set) var copied = false
+    @Published private(set) var verified = false
+
+    init(credential: String, recordID: String, clientName: String, onClose: @escaping () -> Void) {
+        self.credential = credential
+        self.recordID = recordID
+        self.clientName = clientName
+        self.onClose = onClose
+    }
+
+    func show() {
+        let view = CredentialSetupView(setup: self)
+        let panel = NSWindow(contentViewController: NSHostingController(rootView: view))
+        panel.styleMask = [.titled, .closable]
+        panel.title = "Connect a Client"
+        panel.isReleasedWhenClosed = false
+        panel.delegate = self
+        window = panel
+        panel.center()
+        NSApp.activate(ignoringOtherApps: true)
+        panel.makeKeyAndOrderFront(nil)
+    }
+
+    func showExisting() {
+        window?.makeKeyAndOrderFront(nil)
+    }
+
+    func copyValue() {
+        guard let credential else { return }
+        let pasteboard = NSPasteboard.general
+        pasteboard.prepareForNewContents(with: .currentHostOnly)
+        pasteboard.setString("", forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
+        copied = pasteboard.setString(credential, forType: .string)
+    }
+
+    func confirm() {
+        credential = nil
+        verified = true
+    }
+
+    func close() {
+        window?.close()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        credential = nil
+        window?.delegate = nil
+        window = nil
+        onClose()
+    }
+}
+
+private struct CredentialSetupView: View {
+    @ObservedObject var setup: CredentialSetupWindow
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(setup.clientName).font(.title2.bold())
+            if setup.verified {
+                Label("Credential verified", systemImage: "checkmark.circle.fill")
+                    .foregroundStyle(.green)
+                Text("A new connection used this credential successfully.")
+            } else {
+                Text("Add this environment variable to the iMCP server in your client’s settings.")
+                Text(ClientCredential.environmentVariable)
+                    .font(.body.monospaced())
+                    .textSelection(.enabled)
+                Button(setup.copied ? "Copy Value Again" : "Copy Value") {
+                    setup.copyValue()
+                }
+                Text("Save and reconnect the client. Keep this window open until the credential is verified.")
+                Label("Waiting for the credential…", systemImage: "clock")
+                    .foregroundStyle(.secondary)
+                Text("Once this window closes, iMCP can’t show the value again. Closing keeps the approval.")
+                    .font(.caption)
+            }
+            Divider()
+            HStack {
+                Text("Other requests wait until you close this window and may time out.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button(setup.verified ? "Done" : "Close") { setup.close() }
+            }
+        }
+        .padding(22)
+        .frame(width: 420, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}
