@@ -392,12 +392,16 @@ struct ClientsSettingsView<Model: SettingsModel>: View {
 
     private var rows: [ConnectionItem] {
         let items = ConnectionItem.list(model.trustedClients, doctor: doctor)
+        let reports = doctor.reports
+        var active: Set<String> = []
+        for client in model.trustedClients where model.progress(for: client.id).contains(where: { $0.initialized }) {
+            active.insert(client.id)
+        }
+        let connectedIDs = active
         return items.sorted { lhs, rhs in
             func rank(_ item: ConnectionItem) -> Int {
-                if item.clients.contains(where: { client in
-                    model.progress(for: client.id).contains { $0.initialized }
-                }) { return 0 }
-                if let app = item.app, let report = doctor.reports[app.sharedConfig],
+                if item.clients.contains(where: { connectedIDs.contains($0.id) }) { return 0 }
+                if let app = item.app, let report = reports[app.sharedConfig],
                     report.state != .configured { return 1 }
                 return item.clients.isEmpty ? 3 : 2
             }
@@ -858,9 +862,10 @@ struct DoctorSheet<Model: SettingsModel>: View {
     private var apps: [ConnectionItem] {
         let items = ConnectionItem.list(server.trustedClients, doctor: doctor)
             .filter { item in item.app.map { doctor.visibleApps.contains($0) } ?? false }
+        let reports = doctor.reports
         return items.sorted { lhs, rhs in
             func score(_ item: ConnectionItem) -> Int {
-                guard let app = item.app, let report = doctor.reports[app.sharedConfig] else { return 1 }
+                guard let app = item.app, let report = reports[app.sharedConfig] else { return 1 }
                 return report.state == .configured ? 2 : 0
             }
             return score(lhs) < score(rhs)
