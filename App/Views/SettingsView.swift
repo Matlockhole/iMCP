@@ -277,218 +277,432 @@ struct GeneralSettingsView<Model: SettingsModel>: View {
 
 struct ClientsSettingsView<Model: SettingsModel>: View {
     @ObservedObject var model: Model
-    @State private var isConfirmingRemoveAll = false
-    @State private var refreshID = UUID()
-    @State private var listener: ListenerHealth?
-    @State private var executable: Bool?
-    @State private var configuration: ClaudeDesktopSettings.Check?
-    @State private var checkedAt: Date?
+    @ObservedObject private var doctor = ConnectionDoctor.shared
+    @State private var showDoctor = false
+    @State private var confirmingReset = false
+    @State private var removing: ClientRecord?
+    @State private var refresh = UUID()
 
     private var live: ServerController? { model as? ServerController }
 
-    private var listenerDescription: String {
-        switch listener {
-        case .disabled: return "Server disabled. Enable it in the menu bar."
-        case .stopped: return "Server stopped."
-        case .unavailable: return "Socket unavailable. Check for another copy of iMCP."
-        case .listening: return "Listening on the local socket"
-        case nil: return "Checking the local socket…"
-        }
+    private var available: [DoctorApp] {
+        DoctorApp.allCases.filter { doctor.installed[$0] != nil || doctor.selected[$0.sharedConfig] != nil }
     }
 
-    private var configurationDescription: String {
-        switch configuration {
-        case .missing: return "No iMCP entry in the selected file."
-        case .invalid: return "Invalid configuration. Check the JSON before setup."
-        case .wrongCommand: return "Server path differs. Review the entry or run setup again."
-        case .commandMatches: return "Server path matches. No credential set. Signature approval is available."
-        case .trustedCredential: return "Server path and trusted credential match."
-        case .unknownCredential: return "Unrecognized credential. Review the client’s iMCP environment."
-        case .noAccess: return "No readable configuration selected. Status unknown."
-        case nil: return "Checking the selected configuration…"
-        }
+    private var needsAttention: Bool {
+        doctor.listener != .listening || !doctor.executable
+            || doctor.reports.values.contains { $0.state != .configured }
+            || doctor.selected.count > doctor.reports.count
+            || !(live?.awaitingCredential.isEmpty ?? true)
     }
 
-    private func checkConnections() async {
-        guard let live else { return }
-        let command = model.serverCommand
-        let ids = Set(model.trustedClients.map(\.id))
-        let status = await live.listenerHealth()
-        guard !Task.isCancelled else { return }
-        listener = status
-        executable = FileManager.default.isExecutableFile(atPath: command)
-        let result = await ClaudeDesktop.checkConfiguration(command: command, trustedIDs: ids)
-        guard !Task.isCancelled else { return }
-        configuration = result
-        checkedAt = Date()
-    }
-
-    @ViewBuilder
-    private func sessionDetails(_ client: ClientRecord) -> some View {
-        if let live {
-            let count = live.sessionCount(for: client.id)
-            if live.awaitingCredential.contains(client.id) {
-                Label("Waiting for first credential use", systemImage: "clock")
-                    .foregroundStyle(.orange)
-            } else if count > 0 {
-                Label("Open sessions: \(count)", systemImage: "link")
-                    .foregroundStyle(.green)
-            } else {
-                Text("No open session").foregroundStyle(.secondary)
-            }
-            if let date = live.lastAuthentication[client.id] {
-                Text("Last automatic approval: \(date.formatted())")
-            }
-        }
+    private var summary: String {
+        if doctor.lastCheck == nil { return "Checking connections…" }
+        if doctor.listener == .disabled { return "Server paused" }
+        if needsAttention { return "Review connections" }
+        return "Server ready"
     }
 
     var body: some View {
-        let serverCommand = model.serverCommand
-        let trustedClients = model.trustedClients
-        let legacyTrustedClientNames = model.legacyTrustedClientNames
-
         Form {
             if let live {
-                Section("Diagnostics") {
-                    LabeledContent {
-                        Button("Check Again") { refreshID = UUID() }
-                    } label: {
-                        Label(listenerDescription, systemImage: "network")
-                        if let checkedAt {
-                            Text("Last checked: \(checkedAt.formatted())")
-                        }
-                    }
-                    if let executable, !executable {
-                        Label("Server executable missing or inaccessible", systemImage: "exclamationmark.triangle")
-                    }
-                    if live.hasPendingSetup {
-                        Button("Show Credential Setup") { live.showPendingSetup() }
-                    }
-                    if live.waitingRequests > 0 {
-                        Text("Requests waiting for approval: \(live.waitingRequests)")
-                    }
-                    if let date = live.lastUnknownCredential {
-                        Text("Last unrecognized credential: \(date.formatted())")
-                            .foregroundStyle(.secondary)
-                    }
-                }
-            }
-
-            Section {
-                if trustedClients.isEmpty {
-                    VStack(spacing: 4) {
-                        Text("No Trusted Clients")
-                        Text("To trust a client, select “Always allow” when you approve its connection.")
-                            .font(.caption)
-                    }
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 8)
-                } else {
-                    ForEach(trustedClients) { client in
-                        LabeledContent {
-                            Button("Remove") {
-                                model.removeTrustedClient(client)
-                            }
-                        } label: {
-                            let since = client.issuedAt.formatted(date: .abbreviated, time: .omitted)
-                            Text(client.displayName).bold()
-                            sessionDetails(client)
-                            if let signature = client.signature {
-                                // The verified publisher, not the name that the client reported.
-                                Text(signature.publisher ?? "Team \(signature.team)")
-                                    .help("Team \(signature.team)")
-                                Text("Trusted by signature since \(since)")
-                            } else {
-                                Text("Trusted by credential since \(since)")
-                            }
-                        }
-                    }
-                }
-            } header: {
-                Text("Trusted Connections")
-            } footer: {
-                VStack(alignment: .trailing) {
-                    Text("Removing trust closes its sessions. Other trusted entries can still authorize connections.")
-                        .frame(maxWidth: .infinity, alignment: .leading)
-
-                    if !trustedClients.isEmpty || !legacyTrustedClientNames.isEmpty {
-                        Button("Remove All…") {
-                            isConfirmingRemoveAll = true
-                        }
-                    }
-                }
-            }
-
-            if !legacyTrustedClientNames.isEmpty {
                 Section {
-                    ForEach(legacyTrustedClientNames, id: \.self) { name in
-                        LabeledContent(name) {
-                            Button("Remove") {
-                                model.removeLegacyTrustedClient(name)
-                            }
+                    HStack(spacing: 12) {
+                        Image(systemName: needsAttention ? "stethoscope" : "checkmark.circle.fill")
+                            .font(.system(size: 28, weight: .medium))
+                            .foregroundStyle(needsAttention ? Color.orange : Color.green)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(summary).font(.headline)
+                            let active = live.sessions.values.filter { $0.initialized }.count
+                            let enabled = model.computedServiceConfigs.filter { $0.binding.wrappedValue }.count
+                            Text("\(active) initialized · \(enabled) services on")
+                                .font(.callout).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("Connection Doctor") {
+                            showDoctor = true
+                            refresh = UUID()
                         }
                     }
-                } header: {
-                    Text("Approve Again")
-                } footer: {
-                    Text(
-                        "Earlier versions of iMCP trusted these clients by the name they reported, which any app can claim. They need your approval the next time they connect. Select “Always allow” to trust one by its code signature or, if iMCP can’t verify it, by a credential."
-                    )
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 6)
+                    if live.hasPendingSetup {
+                        LabeledContent("Credential setup", value: "\(live.waitingRequests) requests waiting")
+                        Button("Continue Setup") { live.showPendingSetup() }
+                    }
+                    if let note = doctor.note {
+                        HStack {
+                            Text(note).font(.callout)
+                            Spacer()
+                            Button("Dismiss") { doctor.note = nil }.buttonStyle(.link)
+                        }
+                    }
                 }
             }
 
-            Section("Add a Connection") {
-                LabeledContent {
-                    Button("Set Up…") {
-                        ClaudeDesktop.showConfigurationPanel()
-                        refreshID = UUID()
-                    }
-                } label: {
-                    Label("Claude Desktop", systemImage: "desktopcomputer")
-                    if live != nil {
-                        Text(configurationDescription)
+            if !model.trustedClients.isEmpty {
+                Section("My Connections") {
+                    ForEach(model.trustedClients) { client in
+                        DisclosureGroup {
+                            if let signature = client.signature {
+                                Text(signature.publisher ?? "Team \(signature.team)")
+                            }
+                            Text("Trusted since \(client.issuedAt.formatted())")
+                            if let date = live?.lastAuthentication[client.id] {
+                                Text("Last automatic approval: \(date.formatted())")
+                            }
+                            if let live {
+                                SessionChecks(items: live.progress(for: client.id))
+                            }
+                            Button("Remove Trust…", role: .destructive) { removing = client }
+                        } label: {
+                            trustedRow(client)
+                        }
                     }
                 }
+            }
 
-                DisclosureGroup("Codex and ChatGPT") {
-                    Text("They share the Codex configuration. Add iMCP once in MCP settings using the server command below, then restart the connection.")
-                    Text("For the Codex CLI, run this command if iMCP is not yet configured:")
-                    Text("codex mcp add iMCP -- '\(serverCommand.replacingOccurrences(of: "'", with: "'\\''"))'")
-                        .font(.callout.monospaced())
-                        .textSelection(.enabled)
-                }
-
-                LabeledContent {
-                    Button("Copy") {
-                        let pasteboard = NSPasteboard.general
-                        pasteboard.clearContents()
-                        pasteboard.setString(serverCommand, forType: .string)
-                        _ = NSSound.play(.pop)
+            if let live {
+                if !available.isEmpty {
+                    Section("Apps & Settings") {
+                        ForEach(available) { app in
+                            AppConnectionRow(app: app, server: live, doctor: doctor)
+                        }
                     }
-                } label: {
-                    Text("Server Command")
-                    Text(serverCommand)
-                        .textSelection(.enabled)
+                }
+                Section("Connect another app") {
+                    Menu("Choose an app…") {
+                        ForEach(DoctorApp.allCases) { app in
+                            Button(app.rawValue) {
+                                doctor.select(app)
+                                refresh = UUID()
+                            }
+                        }
+                    }
+                    .disabled(doctor.writing)
+                    if doctor.selected[.claude] == nil {
+                        Button("Set Up Claude Desktop…") {
+                            ClaudeDesktop.showConfigurationPanel()
+                            refresh = UUID()
+                        }
+                    }
+                    DisclosureGroup("Manual setup and command line") {
+                        Text("Use this command as the local MCP server in your client. Restart the connection and approve it here.")
+                        CopyLine(value: model.serverCommand)
+                        Text("Codex and ChatGPT share a configuration. Register iMCP only once.")
+                        CopyLine(value: "codex mcp add iMCP -- " + shellPath)
+                        Text("Claude Code")
+                        CopyLine(value: "claude mcp add --scope user iMCP -- " + shellPath)
+                    }
+                }
+            }
+
+            if !model.legacyTrustedClientNames.isEmpty {
+                Section("Approve again") {
+                    ForEach(model.legacyTrustedClientNames, id: \.self) { name in
+                        LabeledContent(name) {
+                            Button("Remove") { model.removeLegacyTrustedClient(name) }
+                        }
+                    }
+                }
+            }
+            if !model.trustedClients.isEmpty || !model.legacyTrustedClientNames.isEmpty {
+                Section {
+                    DisclosureGroup("Advanced") {
+                        Text("Removing trust closes its sessions. Other trusted entries can still authorize connections.")
+                        Button("Remove All Trust…", role: .destructive) { confirmingReset = true }
+                    }
                 }
             }
         }
         .formStyle(.grouped)
         .navigationTitle("Connections")
-        .task(id: refreshID) { await checkConnections() }
-        .onChange(of: model.trustedClients.map(\.id)) { refreshID = UUID() }
+        .task(id: refresh) {
+            if let live { await doctor.check(live) }
+        }
+        .onChange(of: model.trustedClients.map(\.id)) { refresh = UUID() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            refreshID = UUID()
+            refresh = UUID()
         }
-        .alert("Remove All Trusted Clients?", isPresented: $isConfirmingRemoveAll) {
-            Button("Remove All", role: .destructive) {
-                model.resetTrustedClients()
-            }
+        .sheet(isPresented: $showDoctor) {
+            if let live { DoctorSheet(server: live, doctor: doctor) }
+        }
+        .alert("Remove All Trusted Clients?", isPresented: $confirmingReset) {
+            Button("Remove All", role: .destructive) { model.resetTrustedClients() }
             Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Each client needs your approval again the next time it connects.")
         }
+        .alert("Remove Trust?", isPresented: Binding(
+            get: { removing != nil },
+            set: { if !$0 { removing = nil } }
+        ), presenting: removing) { client in
+            Button("Remove", role: .destructive) { model.removeTrustedClient(client) }
+            Button("Cancel", role: .cancel) {}
+        } message: { client in
+            Text("Sessions authorized by \(client.displayName) will close.")
+        }
+    }
+
+    private var shellPath: String {
+        "'" + model.serverCommand.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    private func trustedRow(_ client: ClientRecord) -> some View {
+        let sessions = live?.progress(for: client.id) ?? []
+        let ready = sessions.contains { $0.initialized }
+        let waiting = live?.awaitingCredential.contains(client.id) == true
+        let status = waiting ? "Awaiting key" : ready ? "Connected" : sessions.isEmpty ? "Idle" : "Initializing"
+        let color: Color = waiting ? .orange : ready ? .green : .secondary
+        return HStack(spacing: 10) {
+            Image(systemName: client.signature == nil ? "key.fill" : "checkmark.shield.fill")
+                .foregroundStyle(Color.accentColor)
+                .frame(width: 32, height: 32)
+                .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 9))
+            VStack(alignment: .leading, spacing: 2) {
+                Text(client.displayName).fontWeight(.medium).lineLimit(1)
+                Text(client.signature == nil ? "Credential · reported name" : "Verified signature")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            Text(status).font(.callout).foregroundStyle(color)
+                .padding(.horizontal, 8).padding(.vertical, 3)
+                .background(color.opacity(0.10), in: Capsule())
+        }
+        .padding(.vertical, 3)
+    }
+}
+
+private struct CopyLine: View {
+    let value: String
+    var body: some View {
+        HStack {
+            Text(value).font(.caption.monospaced()).textSelection(.enabled)
+            Spacer()
+            Button("Copy") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(value, forType: .string)
+            }
+        }
+    }
+}
+
+private struct DoctorCheck: View {
+    let title: String
+    let passed: Bool?
+
+    var body: some View {
+        let icon = passed == nil ? "circle.dotted" : passed == true ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
+        HStack {
+            Image(systemName: icon)
+                .foregroundStyle(passed == nil ? Color.secondary : passed == true ? Color.green : Color.orange)
+                .accessibilityLabel(passed == nil ? "Pending" : passed == true ? "Passed" : "Check required")
+            Text(title)
+        }
+    }
+}
+
+private struct SessionChecks: View {
+    let items: [SessionProgress]
+
+    var body: some View {
+        if items.isEmpty {
+            DoctorCheck(title: "Waiting for a connection", passed: nil)
+        }
+        ForEach(items.indices, id: \.self) { index in
+            let item = items[index]
+            if items.count > 1 { Text("Session \(index + 1)").font(.headline) }
+            DoctorCheck(title: "Connection admitted", passed: true)
+            DoctorCheck(title: item.initialized ? "MCP initialized" : "Waiting for MCP initialization",
+                        passed: item.initialized ? true : nil)
+            if let count = item.listedTools {
+                DoctorCheck(title: "Last tool listing: \(count) tools", passed: count > 0)
+            } else {
+                DoctorCheck(title: "No tool list requested yet", passed: nil)
+            }
+        }
+    }
+}
+
+private struct AppConnectionRow: View {
+    let app: DoctorApp
+    @ObservedObject var server: ServerController
+    @ObservedObject var doctor: ConnectionDoctor
+    @State private var expanded = false
+
+    private var key: DoctorApp { app.sharedConfig }
+    private var report: ConnectionRepair.Report? { doctor.reports[key] }
+
+    private var status: String {
+        switch report?.state {
+        case .missing: return "iMCP not registered"
+        case .wrongPath: return "Server path changed"
+        case .configured: return report?.trustedID == nil ? "Server path matches" : "Path and key match"
+        case .unknownKey: return "Unrecognized credential"
+        case .unsupported: return "Manual review needed"
+        case nil: return doctor.selected[key] == nil ? "Select settings to check" : "Settings unavailable"
+        }
+    }
+
+    var body: some View {
+        DisclosureGroup(isExpanded: $expanded) {
+            DoctorCheck(title: doctor.installed[app] == nil ? "App not detected" : "App detected",
+                        passed: doctor.installed[app] == nil ? nil : true)
+            Text(doctor.selected[key]?.path ?? "~/" + app.relativePath)
+                .textSelection(.enabled).font(.caption.monospaced()).foregroundStyle(.secondary)
+            if let report {
+                DoctorCheck(title: status, passed: report.state == .configured)
+                if let id = report.trustedID {
+                    Text("Sessions using this key").font(.headline)
+                    SessionChecks(items: server.progress(for: id))
+                } else if report.state == .unknownKey {
+                    Text("Review IMCP_CLIENT_CREDENTIAL in the client. A signature can also authorize it. Reconnect for a new approval if needed.")
+                    if server.hasPendingSetup {
+                        Button("Show Credential Setup") { server.showPendingSetup() }
+                    }
+                } else if report.state == .unsupported {
+                    Text("Check the format and the iMCP entry in the app. Complex configurations are left untouched.")
+                }
+            }
+            if app.format == .codex {
+                Text("ChatGPT and Codex share this file. Only an existing plain iMCP command can be repaired here.")
+                if report == nil || report?.state == .unsupported {
+                    Text("For a new connection, use Manual setup and command line in Connections.")
+                }
+            }
+            if report?.state == .missing || report?.state == .wrongPath {
+                Text("Only the iMCP server command will be set. JSON formatting may change. Undo is available until iMCP quits, unless the file changes again.")
+            }
+            controls
+        } label: {
+            HStack(spacing: 10) {
+                if let url = doctor.installed[app] {
+                    Image(nsImage: NSWorkspace.shared.icon(forFile: url.path))
+                        .resizable().frame(width: 34, height: 34)
+                } else {
+                    Image(systemName: "app.dashed").frame(width: 34, height: 34)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(app.rawValue).fontWeight(.medium)
+                    Text(status).font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                if let report, report.state != .configured {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange).accessibilityLabel("Needs attention")
+                }
+            }
+            .padding(.vertical, 3)
+        }
+    }
+
+    private var controls: some View {
+        HStack {
+            Button(doctor.selected[key] == nil ? "Choose Settings…" : "Change File…") {
+                doctor.select(app)
+                Task { await doctor.check(server) }
+            }
+            if doctor.backups[key]?.url == doctor.selected[key], doctor.backups[key] != nil {
+                Button("Undo Repair") {
+                    Task { await doctor.change(app, server: server, undo: true) }
+                }
+            }
+            if report?.state == .missing || report?.state == .wrongPath {
+                Button(report?.state == .missing ? "Add iMCP" : "Fix Path") {
+                    Task { await doctor.change(app, server: server, undo: false) }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(!doctor.executable)
+            }
+        }
+        .disabled(doctor.writing || doctor.checking)
+    }
+}
+
+private struct DoctorSheet: View {
+    @ObservedObject var server: ServerController
+    @ObservedObject var doctor: ConnectionDoctor
+    @Environment(\.dismiss) private var dismiss
+
+    private var listenerLabel: String {
+        switch doctor.listener {
+        case .disabled: return "Enable the server in the menu bar"
+        case .stopped: return "Server stopped"
+        case .unavailable: return "Socket unavailable. Check for another copy of iMCP."
+        case .listening: return "Listening on the local socket"
+        case nil: return "Checking the socket…"
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                Image(systemName: "stethoscope").font(.title).foregroundStyle(Color.accentColor)
+                VStack(alignment: .leading) {
+                    Text("Connection Doctor").font(.title2.bold())
+                    if let date = doctor.lastCheck {
+                        Text("Checked \(date.formatted())").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                Spacer()
+                if doctor.checking || doctor.writing {
+                    ProgressView().controlSize(.small)
+                }
+                Button("Run Checks") { Task { await doctor.check(server) } }
+                    .disabled(doctor.checking || doctor.writing)
+            }
+            .padding(20)
+            Divider()
+            Form {
+                Section("This Mac") {
+                    DoctorCheck(title: doctor.executable ? "Server executable available" : "Server executable unavailable",
+                                passed: doctor.lastCheck == nil ? nil : doctor.executable)
+                    HStack {
+                        DoctorCheck(title: listenerLabel, passed: doctor.listener.map { $0 == .listening })
+                        Spacer()
+                        if doctor.listener == .unavailable {
+                            Button("Retry") {
+                                Task {
+                                    await server.retryListener()
+                                    await doctor.check(server)
+                                }
+                            }
+                        }
+                    }
+                    if let note = doctor.note { Text(note) }
+                    if server.waitingRequests > 0 {
+                        Text("Waiting for approval: \(server.waitingRequests)")
+                    }
+                    TimelineView(.periodic(from: .now, by: 5)) { context in
+                        let count = server.recentRequests.filter { context.date.timeIntervalSince($0) < 30 }.count
+                        if count >= 3 {
+                            DoctorCheck(title: "\(count) approval requests in 30 seconds. Check for retries or parallel clients.", passed: false)
+                        }
+                    }
+                    if let date = server.lastUnknownCredential {
+                        Text("Last unrecognized credential: \(date.formatted())").foregroundStyle(.secondary)
+                    }
+                }
+                Section("Live sessions") {
+                    SessionChecks(items: Array(server.sessions.values))
+                }
+                Section("App settings") {
+                    ForEach(DoctorApp.allCases) { app in
+                        if doctor.installed[app] != nil || doctor.selected[app.sharedConfig] != nil {
+                            AppConnectionRow(app: app, server: server, doctor: doctor)
+                        }
+                    }
+                    if doctor.installed.isEmpty && doctor.selected.isEmpty {
+                        Text("No supported app detected. Choose an app in Connections to select its settings.")
+                    }
+                }
+            }
+            .formStyle(.grouped)
+            Divider()
+            HStack {
+                Text("Checks never call tools or edit settings.").font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+            }
+            .padding(16)
+        }
+        .frame(width: 500, height: 520)
     }
 }
