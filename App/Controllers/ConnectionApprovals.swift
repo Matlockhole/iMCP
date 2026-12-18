@@ -4,7 +4,7 @@ struct ApprovalPolicy: Equatable, Sendable {
     /// including connections that haven't sent their initialize request.
     var maximumUnapprovedConnections = 10
     /// The most approval dialogs on screen at once.
-    var maximumOpenDialogs = 3
+    var maximumOpenDialogs = 1
     /// The most connections waiting for a decision, in open or queued dialogs.
     var maximumWaitingConnections = 8
     /// How long a request waits for a decision before iMCP denies it.
@@ -88,6 +88,18 @@ struct ApprovalQueue<Request, Waiter> {
 
     let policy: ApprovalPolicy
     private(set) var entries: [Entry] = []
+    /// Keep deadlines and capacity limits active while a credential is being installed.
+    private(set) var presentationPaused = false
+
+    mutating func pausePresentation() {
+        presentationPaused = true
+    }
+
+    mutating func resumePresentation() -> [Entry] {
+        presentationPaused = false
+        return promote()
+    }
+
     private var cooldowns: [String: Instant] = [:]
 
     init(policy: ApprovalPolicy = .default) {
@@ -136,7 +148,7 @@ struct ApprovalQueue<Request, Waiter> {
         }
 
         let deadline = now.advanced(by: policy.expiry)
-        let isShown = shownCount < policy.maximumOpenDialogs
+        let isShown = !presentationPaused && shownCount < policy.maximumOpenDialogs
         entries.append(
             Entry(
                 key: key,
@@ -194,6 +206,7 @@ struct ApprovalQueue<Request, Waiter> {
 
     /// Shows queued requests, oldest first, while there's room.
     private mutating func promote() -> [Entry] {
+        guard !presentationPaused else { return [] }
         var promoted: [Entry] = []
         for index in entries.indices where !entries[index].isShown {
             guard shownCount < policy.maximumOpenDialogs else { break }

@@ -30,6 +30,31 @@ final class ConnectionApprovalsTests: XCTestCase {
         )
     }
 
+    func testCredentialSetupHoldsExistingAndIncomingRequests() {
+        var queue = Queue()
+        _ = enqueue(&queue, key: "first", waiter: 1)
+        _ = enqueue(&queue, key: "second", waiter: 2)
+        XCTAssertEqual(queue.shownCount, 1)
+        queue.pausePresentation()
+        XCTAssertTrue(queue.resolve(key: "first", approved: true, now: start).promoted.isEmpty)
+        _ = enqueue(&queue, key: "third", waiter: 3)
+        XCTAssertEqual(queue.shownCount, 0)
+        XCTAssertEqual(queue.waitingCount, 2)
+        XCTAssertEqual(queue.resumePresentation().map(\.key), ["second"])
+        XCTAssertEqual(queue.cancel(id: 2).resolution.promoted.map(\.key), ["third"])
+    }
+
+    func testPausedRequestsStillExpireAndDisconnect() {
+        var queue = Queue()
+        queue.pausePresentation()
+        _ = enqueue(&queue, key: "one", waiter: 1)
+        _ = enqueue(&queue, key: "two", waiter: 2)
+        XCTAssertEqual(queue.cancel(id: 1).waiter, 1)
+        XCTAssertEqual(queue.expire(now: start.advanced(by: .seconds(121))).removed.map(\.key), ["two"])
+        XCTAssertTrue(queue.resumePresentation().isEmpty)
+        XCTAssertEqual(queue.waitingCount, 0)
+    }
+
     // MARK: - Admission
 
     func testRejectsConnectionsWhileDisabled() {
