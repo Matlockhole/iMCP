@@ -216,3 +216,41 @@ struct ApprovalQueue<Request, Waiter> {
         return promoted
     }
 }
+
+/// What the server actually listed on one admitted socket.
+struct SessionProgress: Sendable {
+    enum Health: Equatable {
+        case initializing, awaitingList, stale, empty, listed(Int)
+    }
+
+    var initialized = false
+    var listed: Set<String>?
+    private(set) var requestedRefresh = false
+
+    mutating func recordListing(_ names: Set<String>) {
+        listed = names
+        requestedRefresh = false
+    }
+
+    func health(comparedWith current: Set<String>?) -> Health {
+        guard initialized else { return .initializing }
+        guard let listed else { return .awaitingList }
+        if let current, listed != current { return .stale }
+        return listed.isEmpty ? .empty : .listed(listed.count)
+    }
+
+    func canRefresh(comparedWith current: Set<String>?) -> Bool {
+        guard !requestedRefresh, let current, !current.isEmpty else { return false }
+        switch health(comparedWith: current) {
+        case .awaitingList, .stale: return true
+        default: return false
+        }
+    }
+
+    /// Mark before sending. A fast client may already have listed again when the send returns.
+    mutating func beginRefresh(comparedWith current: Set<String>?) -> Bool {
+        guard canRefresh(comparedWith: current) else { return false }
+        requestedRefresh = true
+        return true
+    }
+}

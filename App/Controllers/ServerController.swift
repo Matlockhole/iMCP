@@ -262,12 +262,6 @@ enum ServiceRegistry {
     }
 }
 
-/// Observations from the admitted socket, never from a client's self-reported name.
-struct SessionProgress: Sendable {
-    var initialized = false
-    var listedTools: Int?
-}
-
 enum ListenerHealth: Sendable, Equatable {
     case disabled, stopped, unavailable, listening
 }
@@ -303,9 +297,19 @@ final class ServerController: ObservableObject {
             sessions[id] = SessionProgress()
         case .initialized:
             sessions[id]?.initialized = true
-        case .listed(let count):
-            sessions[id]?.listedTools = count
+        case .listed(let names):
+            sessions[id]?.recordListing(names)
         }
+    }
+
+    func currentCatalog() async -> Set<String>? {
+        await networkManager.currentCatalog()
+    }
+
+    func refreshToolLists() async {
+        guard let current = await currentCatalog() else { return }
+        let targets = sessions.keys.filter { sessions[$0]?.beginRefresh(comparedWith: current) == true }
+        await networkManager.refreshToolLists(for: targets)
     }
 
     func retryListener() async {
@@ -1086,7 +1090,7 @@ actor ServerNetworkManager {
     private var connectionClosedHandler: ConnectionClosedHandler?
 
     enum Activity: Sendable {
-        case admitted, initialized, listed(Int)
+        case admitted, initialized, listed(Set<String>)
     }
 
     private var activityHandler: (@Sendable (UUID, Activity) async -> Void)?
@@ -1475,29 +1479,9 @@ actor ServerNetworkManager {
 
             log.debug("Handling ListTools request for \(connectionID)")
 
-            var tools: [MCP.Tool] = []
-            if await self.isEnabledState {
-                for service in await self.services {
-                    let serviceId = String(describing: type(of: service))
-
-                    // Read binding on the actor for consistency.
-                    if let isServiceEnabled = await self.serviceBindings[serviceId]?.wrappedValue,
-                        isServiceEnabled
-                    {
-                        for tool in service.listedTools() {
-                            if await self.disabledTools.contains(tool.name) {
-                                log.debug("Skipping disabled tool: \(tool.name)")
-                                continue
-                            }
-                            log.debug("Adding tool: \(tool.name)")
-                            tools.append(try tool.listing())
-                        }
-                    }
-                }
-            }
-
+            let tools = try await self.availableTools()
             log.info("Returning \(tools.count) available tools for \(connectionID)")
-            await self.observe(connectionID, .listed(tools.count))
+            await self.observe(connectionID, .listed(Set(tools.map(\.name))))
             return ListTools.Result(tools: tools)
         }
 
@@ -1597,6 +1581,32 @@ actor ServerNetworkManager {
                 ],
                 isError: true
             )
+        }
+    }
+
+    // Share filtering with tools/list. Listing describes tools without running any of them.
+    private func availableTools() throws -> [MCP.Tool] {
+        guard isEnabledState else { return [] }
+        var result: [MCP.Tool] = []
+        for service in services {
+            let id = String(describing: type(of: service))
+            guard serviceBindings[id]?.wrappedValue == true else { continue }
+            for tool in service.listedTools() where !disabledTools.contains(tool.name) {
+                result.append(try tool.listing())
+            }
+        }
+        return result
+    }
+
+    func currentCatalog() -> Set<String>? {
+        guard isRunningState, isEnabledState else { return nil }
+        return try? Set(availableTools().map(\.name))
+    }
+
+    func refreshToolLists(for ids: [UUID]) async {
+        for id in ids where isRunningState && isEnabledState {
+            guard !removedConnections.contains(id), !unapprovedConnections.contains(id) else { continue }
+            await connections[id]?.notifyToolListChanged()
         }
     }
 

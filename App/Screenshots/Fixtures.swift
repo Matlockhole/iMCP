@@ -106,7 +106,7 @@
     final class FixtureSettings: SettingsModel {
         let defaults: UserDefaults
         let connectionDoctor = ConnectionDoctor.example()
-        let sessions = [UUID(): SessionProgress(initialized: true, listedTools: 28)]
+        let sessions = [UUID(): SessionProgress(initialized: true, listed: Set((1...28).map { "example_\($0)" }))]
         let serverStatus = "Running"
         let awaitingCredential = Set<String>()
         let recentRequests: [Date] = []
@@ -121,6 +121,7 @@
 
         func showPendingSetup() {}
         func retryListener() async {}
+        func refreshToolLists() async {}
 
         /// The services that are on, by the names of their `ServerController` settings without "Enabled".
         private var enabledServices: Set<String> = [

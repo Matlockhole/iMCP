@@ -20,6 +20,7 @@ protocol SettingsModel: ObservableObject {
     func progress(for id: String) -> [SessionProgress]
     func showPendingSetup()
     func retryListener() async
+    func refreshToolLists() async
 
     var computedServiceConfigs: [ServiceConfig] { get }
     func setService(_ config: ServiceConfig, enabled: Bool)
@@ -411,15 +412,23 @@ struct ClientsSettingsView<Model: SettingsModel>: View {
         }
     }
 
+    private var needsReview: Bool {
+        doctor.accessChecks.contains(where: \.needsAttention) || doctor.catalog?.isEmpty != false ||
+            model.sessions.values.contains { $0.health(comparedWith: doctor.catalog) == .stale }
+    }
+
     private var summary: String {
         if doctor.lastCheck == nil { return "Checking server…" }
         if doctor.listener == .disabled { return "Server paused" }
         if doctor.listener != .listening || !doctor.executable { return "Server unavailable" }
+        if needsReview {
+            return "Review connection issues"
+        }
         return "Server running"
     }
 
     private var header: some View {
-        let online = doctor.listener == .listening && doctor.executable
+        let online = doctor.listener == .listening && doctor.executable && !needsReview
         let active = model.sessions.values.filter { $0.initialized }.count
         let enabled = model.computedServiceConfigs.filter { $0.binding.wrappedValue }.count
         let sessions = active == 1 ? "1 active session" : "\(active) active sessions"
@@ -608,6 +617,7 @@ private struct DoctorCheck: View {
 
 private struct SessionChecks: View {
     let items: [SessionProgress]
+    let catalog: Set<String>?
 
     var body: some View {
         if items.isEmpty {
@@ -619,10 +629,16 @@ private struct SessionChecks: View {
             DoctorCheck(title: "Connection admitted", passed: true)
             DoctorCheck(title: item.initialized ? "MCP initialized" : "Waiting for MCP initialization",
                         passed: item.initialized ? true : nil)
-            if let count = item.listedTools {
-                DoctorCheck(title: "Last tool listing: \(count) tools", passed: count > 0)
-            } else {
-                DoctorCheck(title: "No tool list requested yet", passed: nil)
+            switch item.health(comparedWith: catalog) {
+            case .initializing: EmptyView()
+            case .awaitingList: DoctorCheck(title: "Waiting for the first tool list request", passed: nil)
+            case .stale: DoctorCheck(title: "The client’s last tool list is out of date", passed: false)
+            case .empty: DoctorCheck(title: "The last tool list was empty", passed: false)
+            case .listed(let count): DoctorCheck(title: "\(count) tools listed", passed: true)
+            }
+            if item.requestedRefresh {
+                Text("Waiting for a new tool list request. If this persists, reconnect in the app.")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         }
     }
@@ -714,7 +730,7 @@ private struct ConnectionRow<Model: SettingsModel>: View {
                         if let date = server.lastAuthentication[client.id] {
                             Text("Last automatic approval: \(date.formatted())")
                         }
-                        SessionChecks(items: server.progress(for: client.id))
+                        SessionChecks(items: server.progress(for: client.id), catalog: doctor.catalog)
                         Button("Remove Trust…", role: .destructive) { removing = client }
                     }.font(.callout)
                 }
@@ -805,7 +821,7 @@ private struct AppSettingsDetails<Model: SettingsModel>: View {
                 DoctorCheck(title: status, passed: report.state == .configured)
                 if let id = report.trustedID {
                     Text("Sessions using this key").font(.headline)
-                    SessionChecks(items: server.progress(for: id))
+                    SessionChecks(items: server.progress(for: id), catalog: doctor.catalog)
                 } else if report.state == .unknownKey {
                     Text("Review IMCP_CLIENT_CREDENTIAL in the client. A signature can also authorize it. Reconnect for a new approval if needed.")
                     if report.removableKey {
@@ -849,6 +865,72 @@ struct DoctorSheet<Model: SettingsModel>: View {
     @ObservedObject var doctor: ConnectionDoctor
     @Environment(\.dismiss) private var dismiss
 
+    @AppStorage("settingsPane") private var pane = SettingsPane.general
+    @State private var showPassed = false
+
+    @ViewBuilder private func accessRow(_ item: ServiceAccessCheck) -> some View {
+        HStack {
+            switch item.status {
+            case .granted:
+                DoctorCheck(title: "\(item.name) access granted", passed: true)
+            case .foldersSaved:
+                DoctorCheck(title: "Files has saved folders. Access not tested.", passed: nil)
+            case .restricted:
+                DoctorCheck(title: "\(item.name) access restricted by macOS", passed: false)
+            case .notRequested:
+                DoctorCheck(title: "\(item.name) needs permission", passed: false)
+                Spacer()
+                Button("Request Access…") { Task { await doctor.requestAccess(item, on: server) } }
+            case .insufficient:
+                DoctorCheck(title: "\(item.name) needs full access", passed: false)
+                Spacer()
+                Button("Privacy Settings…") {
+                    guard server is ServerController, let section = item.privacyPane else { return }
+                    let link = "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_\(section)"
+                    if let url = URL(string: link), NSWorkspace.shared.open(url) { return }
+                    doctor.note = "Open System Settings → Privacy & Security → \(section) to review iMCP access."
+                }
+                .help("Review iMCP in System Settings → Privacy & Security → \(item.privacyPane ?? item.name)")
+            case .noFolders, .unreadable:
+                DoctorCheck(title: item.status == .noFolders ? "Files has no shared folders" :
+                                "Files can’t read the saved folder list", passed: false)
+                Spacer()
+                Button("Review Files…") {
+                    guard server is ServerController else { return }
+                    dismiss()
+                    pane = .service(item.id)
+                }
+            }
+        }
+        .disabled(doctor.writing || doctor.checking)
+    }
+
+    private var access: some View {
+        let issues = doctor.accessChecks.filter(\.needsAttention)
+        let others = doctor.accessChecks.filter { !$0.needsAttention }
+        return VStack(alignment: .leading, spacing: 7) {
+            Text("Service access").font(.headline)
+            ConnectionCard {
+                VStack(alignment: .leading, spacing: 9) {
+                    if doctor.accessChecks.isEmpty {
+                        Text("Enable Calendar, Contacts, Files, Photos or Reminders to check access.")
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach(issues) { item in accessRow(item) }
+                    if !others.isEmpty {
+                        DisclosureGroup("Checked services (\(others.count))", isExpanded: $showPassed) {
+                            VStack(alignment: .leading, spacing: 8) {
+                                ForEach(others) { item in accessRow(item) }
+                            }
+                            .padding(.top, 6)
+                        }
+                    }
+                }
+                .padding(12)
+            }
+        }
+    }
+
     private var listenerLabel: String {
         switch doctor.listener {
         case .disabled: return "Enable the server in the menu bar"
@@ -889,7 +971,27 @@ struct DoctorSheet<Model: SettingsModel>: View {
                 }
             }
             Divider()
-            SessionChecks(items: Array(server.sessions.values))
+            if doctor.catalog?.isEmpty == true {
+                DoctorCheck(title: "No tools enabled. Turn on a service and its tools in Settings.", passed: false)
+            } else if doctor.catalog == nil && doctor.listener == .listening {
+                DoctorCheck(title: "Couldn’t load the available tool list", passed: false)
+            }
+            let sessions = server.sessions.sorted { $0.key.uuidString < $1.key.uuidString }.map(\.value)
+            SessionChecks(items: sessions, catalog: doctor.catalog)
+            if sessions.contains(where: { $0.canRefresh(comparedWith: doctor.catalog) }) {
+                HStack {
+                    Text("Ask affected apps to reload available tools.")
+                        .font(.callout).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Refresh Tools") {
+                        Task {
+                            await server.refreshToolLists()
+                            await doctor.check(server)
+                        }
+                    }
+                    .disabled(doctor.checking || doctor.writing)
+                }
+            }
             if let date = server.lastUnknownCredential {
                 Text("Last unrecognized credential: \(date.formatted())").foregroundStyle(.secondary)
             }
@@ -941,6 +1043,7 @@ struct DoctorSheet<Model: SettingsModel>: View {
                         Text("Server and sessions").font(.headline)
                         ConnectionCard { checks }
                     }
+                    access
                 }
                 .padding(.horizontal, 18).padding(.vertical, 14)
             }
@@ -952,6 +1055,6 @@ struct DoctorSheet<Model: SettingsModel>: View {
             }
             .padding(.horizontal, 18).padding(.vertical, 12)
         }
-        .frame(width: 462, height: 466)
+        .frame(width: 484, height: 570)
     }
 }

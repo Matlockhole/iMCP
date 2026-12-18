@@ -1,5 +1,8 @@
 import AppKit
 import Combine
+import Contacts
+import EventKit
+import Photos
 import Foundation
 import OSLog
 
@@ -207,6 +210,72 @@ enum DoctorApp: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+/// Only inspect authorization metadata. Do not initialize a service, resolve
+/// a folder bookmark (which can renew it), or request access during a check.
+struct ServiceAccessCheck: Identifiable {
+    enum Status: Equatable {
+        case granted, notRequested, insufficient, restricted, noFolders, foldersSaved, unreadable
+    }
+
+    let id: String
+    let name: String
+    let status: Status
+
+    var needsAttention: Bool { status != .granted && status != .foldersSaved }
+
+    var privacyPane: String? {
+        switch id {
+        case String(describing: CalendarService.self): return "Calendars"
+        case String(describing: RemindersService.self): return "Reminders"
+        case String(describing: ContactsService.self): return "Contacts"
+        case String(describing: PhotosService.self): return "Photos"
+        default: return nil
+        }
+    }
+
+    @MainActor
+    static func inspect(_ config: ServiceConfig) -> Self? {
+        guard config.binding.wrappedValue else { return nil }
+        let status: Status
+        switch config.id {
+        case String(describing: CalendarService.self), String(describing: RemindersService.self):
+            let calendar = config.id == String(describing: CalendarService.self)
+            switch EKEventStore.authorizationStatus(for: calendar ? .event : .reminder) {
+            case .fullAccess: status = .granted
+            case .notDetermined: status = .notRequested
+            case .restricted: status = .restricted
+            default: status = .insufficient
+            }
+        case String(describing: ContactsService.self):
+            switch CNContactStore.authorizationStatus(for: .contacts) {
+            case .authorized: status = .granted
+            case .notDetermined: status = .notRequested
+            case .restricted: status = .restricted
+            default: status = .insufficient
+            }
+        case String(describing: PhotosService.self):
+            switch PHPhotoLibrary.authorizationStatus(for: .readWrite) {
+            case .authorized: status = .granted
+            case .notDetermined: status = .notRequested
+            case .restricted: status = .restricted
+            default: status = .insufficient
+            }
+        case String(describing: FilesService.self):
+            if let data = UserDefaults.standard.data(forKey: FilesRootStore.defaultsKey) {
+                if let grants = try? JSONDecoder().decode([FilesRootStore.Grant].self, from: data) {
+                    status = grants.isEmpty ? .noFolders : .foldersSaved
+                } else {
+                    status = .unreadable
+                }
+            } else {
+                status = .noFolders
+            }
+        default: return nil
+        }
+        return Self(id: config.id, name: config.name, status: status)
+    }
+}
+
 @MainActor
 final class ConnectionDoctor: ObservableObject {
     static let shared = ConnectionDoctor()
@@ -215,6 +284,8 @@ final class ConnectionDoctor: ObservableObject {
     @Published private(set) var selected: [DoctorApp: URL] = [:]
     @Published private(set) var backups: [DoctorApp: ConnectionRepair.Undo] = [:]
     @Published private(set) var listener: ListenerHealth?
+    @Published private(set) var accessChecks: [ServiceAccessCheck] = []
+    @Published private(set) var catalog: Set<String>?
     @Published private(set) var executable = false
     @Published private(set) var checking = false
     @Published private(set) var writing = false
@@ -274,6 +345,14 @@ final class ConnectionDoctor: ObservableObject {
             let model = ConnectionDoctor()
             model.listener = .listening
             model.executable = true
+            model.catalog = Set((1...29).map { "example_\($0)" })
+            model.accessChecks = [
+                .init(id: "CalendarService", name: "Calendar", status: .granted),
+                .init(id: "ContactsService", name: "Contacts", status: .granted),
+                .init(id: "FilesService", name: "Files", status: .foldersSaved),
+                .init(id: "PhotosService", name: "Photos", status: .insufficient),
+                .init(id: "RemindersService", name: "Reminders", status: .granted),
+            ]
             model.lastCheck = Fixtures.day(14, of: 10)
             model.selected = [
                 .claude: URL(fileURLWithPath: "/Example/claude_desktop_config.json"),
@@ -297,6 +376,10 @@ final class ConnectionDoctor: ObservableObject {
         let known = server.knownCredentialIDs
         let status = await server.listenerHealth()
         guard current == generation else { return }
+        let available = await server.currentCatalog()
+        guard current == generation else { return }
+        catalog = available
+        accessChecks = server.computedServiceConfigs.compactMap { ServiceAccessCheck.inspect($0) }
         listener = status
         executable = FileManager.default.isExecutableFile(atPath: command)
         installed = Dictionary(uniqueKeysWithValues: DoctorApp.allCases.compactMap { app in
@@ -321,6 +404,20 @@ final class ConnectionDoctor: ObservableObject {
         reports = results.1
         lastCheck = Date()
         checking = false
+    }
+
+    func requestAccess(_ item: ServiceAccessCheck, on model: any SettingsModel) async {
+        guard let server = model as? ServerController, !writing, !checking,
+              let config = server.computedServiceConfigs.first(where: { $0.id == item.id }),
+              ServiceAccessCheck.inspect(config)?.status == .notRequested else { return }
+        writing = true
+        defer { writing = false }
+        do {
+            try await config.service.activate()
+        } catch {
+            note = "\(item.name) access wasn’t granted. Review its settings below."
+        }
+        await check(server)
     }
 
     func change(_ app: DoctorApp, server model: any SettingsModel, undo: Bool, resetKey: Bool = false) async {

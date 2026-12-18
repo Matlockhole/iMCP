@@ -236,3 +236,45 @@ final class ConnectionApprovalsTests: XCTestCase {
         XCTAssertEqual(enqueue(&queue, key: "a", waiter: 4), .queued(deadline: start + .seconds(120)))
     }
 }
+
+final class SessionProgressTests: XCTestCase {
+    func testHandshakeIsRequiredForRefresh() {
+        var session = SessionProgress()
+        XCTAssertEqual(session.health(comparedWith: ["one"]), .initializing)
+        XCTAssertFalse(session.beginRefresh(comparedWith: ["one"]))
+        session.initialized = true
+        XCTAssertEqual(session.health(comparedWith: ["one"]), .awaitingList)
+        XCTAssertTrue(session.beginRefresh(comparedWith: ["one"]))
+        XCTAssertEqual(session.health(comparedWith: ["one"]), .awaitingList)
+    }
+
+    func testEqualCountsCanHideDifferentTools() {
+        var session = SessionProgress(initialized: true, listed: ["old", "kept"])
+        let current: Set<String> = ["new", "kept"]
+        XCTAssertEqual(session.health(comparedWith: current), .stale)
+        XCTAssertTrue(session.beginRefresh(comparedWith: current))
+        XCTAssertFalse(session.beginRefresh(comparedWith: current))
+        XCTAssertEqual(session.health(comparedWith: current), .stale)
+        session.recordListing(current)
+        XCTAssertFalse(session.requestedRefresh)
+        XCTAssertEqual(session.health(comparedWith: current), .listed(2))
+        XCTAssertFalse(session.beginRefresh(comparedWith: current))
+        XCTAssertTrue(session.beginRefresh(comparedWith: ["another"]))
+    }
+
+    func testUnavailableServerAndEmptyCatalogDoNotTriggerRefresh() {
+        var session = SessionProgress(initialized: true, listed: [])
+        XCTAssertFalse(session.beginRefresh(comparedWith: nil))
+        XCTAssertFalse(session.beginRefresh(comparedWith: []))
+        XCTAssertEqual(session.health(comparedWith: []), .empty)
+        XCTAssertTrue(session.beginRefresh(comparedWith: ["one"]))
+    }
+
+    func testRepeatedListingMustActuallyMatch() {
+        var session = SessionProgress(initialized: true, listed: ["one"])
+        XCTAssertTrue(session.beginRefresh(comparedWith: ["two"]))
+        session.recordListing(["one"])
+        XCTAssertEqual(session.health(comparedWith: ["two"]), .stale)
+        XCTAssertEqual(session.health(comparedWith: ["one"]), .listed(1))
+    }
+}
