@@ -8,6 +8,19 @@ import SwiftUI
 /// In Debug builds, ``ScreenshotMode`` provides invented ones.
 @MainActor
 protocol SettingsModel: ObservableObject {
+    var connectionDoctor: ConnectionDoctor { get }
+    var serverStatus: String { get }
+    var sessions: [UUID: SessionProgress] { get }
+    var recentRequests: [Date] { get }
+    var awaitingCredential: Set<String> { get }
+    var lastAuthentication: [String: Date] { get }
+    var waitingRequests: Int { get }
+    var hasPendingSetup: Bool { get }
+    var lastUnknownCredential: Date? { get }
+    func progress(for id: String) -> [SessionProgress]
+    func showPendingSetup()
+    func retryListener() async
+
     var computedServiceConfigs: [ServiceConfig] { get }
     func setService(_ config: ServiceConfig, enabled: Bool)
 
@@ -42,6 +55,7 @@ protocol SettingsModel: ObservableObject {
 }
 
 extension ServerController: SettingsModel {
+    var connectionDoctor: ConnectionDoctor { .shared }
     var serverCommand: String {
         Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/imcp-server").path
     }
@@ -277,7 +291,7 @@ struct GeneralSettingsView<Model: SettingsModel>: View {
 
 struct ClientsSettingsView<Model: SettingsModel>: View {
     @ObservedObject var model: Model
-    @ObservedObject private var doctor = ConnectionDoctor.shared
+    @ObservedObject private var doctor: ConnectionDoctor
     @State private var showDoctor = false
     @State private var confirmingReset = false
     @State private var removing: ClientRecord?
@@ -285,9 +299,10 @@ struct ClientsSettingsView<Model: SettingsModel>: View {
 
     init(model: Model) {
         self.model = model
+        self.doctor = model.connectionDoctor
     }
 
-    private var live: ServerController? { model as? ServerController }
+    private var live: Model? { model }
 
     private var available: [DoctorApp] { doctor.visibleApps }
 
@@ -533,9 +548,9 @@ private struct SessionChecks: View {
     }
 }
 
-private struct AppConnectionRow: View {
+private struct AppConnectionRow<Model: SettingsModel>: View {
     let app: DoctorApp
-    @ObservedObject var server: ServerController
+    @ObservedObject var server: Model
     @ObservedObject var doctor: ConnectionDoctor
     @State private var expanded = false
     @State private var confirmReset = false
@@ -641,8 +656,8 @@ private struct AppConnectionRow: View {
     }
 }
 
-private struct DoctorSheet: View {
-    @ObservedObject var server: ServerController
+struct DoctorSheet<Model: SettingsModel>: View {
+    @ObservedObject var server: Model
     @ObservedObject var doctor: ConnectionDoctor
     @Environment(\.dismiss) private var dismiss
 

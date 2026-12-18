@@ -269,7 +269,26 @@ final class ConnectionDoctor: ObservableObject {
         }
     }
 
-    func check(_ server: ServerController) async {
+    #if DEBUG
+        static func example() -> ConnectionDoctor {
+            let model = ConnectionDoctor()
+            model.listener = .listening
+            model.executable = true
+            model.lastCheck = Fixtures.day(14, of: 10)
+            model.selected = [
+                .claude: URL(fileURLWithPath: "/Example/claude_desktop_config.json"),
+                .codex: URL(fileURLWithPath: "/Example/config.toml"),
+            ]
+            model.reports = [
+                .claude: .init(state: .configured, revision: Data()),
+                .codex: .init(state: .wrongPath, revision: Data()),
+            ]
+            return model
+        }
+    #endif
+
+    func check(_ model: any SettingsModel) async {
+        guard let server = model as? ServerController else { return }
         generation += 1
         let current = generation
         checking = true
@@ -304,7 +323,8 @@ final class ConnectionDoctor: ObservableObject {
         checking = false
     }
 
-    func change(_ app: DoctorApp, server: ServerController, undo: Bool, resetKey: Bool = false) async {
+    func change(_ app: DoctorApp, server model: any SettingsModel, undo: Bool, resetKey: Bool = false) async {
+        guard let server = model as? ServerController else { return }
         let key = app.sharedConfig
         guard !writing, let url = selected[key] else { return }
         let report = reports[key]

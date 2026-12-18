@@ -1,0 +1,54 @@
+name: Connections preview
+on:
+  push:
+    branches: [feature/connections-diagnostics]
+permissions:
+  contents: read
+concurrency:
+  group: connections-preview
+  cancel-in-progress: true
+jobs:
+  verify:
+    runs-on: macos-15
+    timeout-minutes: 22
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.0.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check Xcode and Swift syntax
+        run: |
+          xcodebuild -version
+          xcrun swiftc -frontend -parse App/Controllers/*.swift App/Integrations/*.swift App/Views/*.swift App/Screenshots/*.swift Tests/imcp-serverTests/*.swift
+      - name: Build unsigned and draw fixture windows
+        run: /bin/bash Scripts/screenshots.sh --draw-in-app "$RUNNER_TEMP/preview"
+      - name: Verify the previews
+        if: always()
+        run: |
+          for name in settings-clients connection-doctor; do
+            for style in light dark; do
+              file="$RUNNER_TEMP/preview/$name-$style.png"
+              test -s "$file"
+              sips -g pixelWidth -g pixelHeight "$file"
+              if [ "$style" = dark ]; then
+                sips -Z 1050 -s format jpeg -s formatOptions 87 "$file" --out "$RUNNER_TEMP/view.jpg"
+                echo "BEGIN_PREVIEW_$name"
+                base64 -i "$RUNNER_TEMP/view.jpg" -b 3000
+                echo "END_PREVIEW_$name"
+              fi
+            done
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: connections-ui
+          retention-days: 7
+          path: |
+            ${{ runner.temp }}/preview/settings-clients-*.png
+            ${{ runner.temp }}/preview/connection-doctor-*.png
+      - name: Run unit tests including connection and repair cases
+        if: always()
+        run: |
+          set -o pipefail
+          xcodebuild -scheme imcp-serverTests -destination 'platform=macOS,arch=arm64' -derivedDataPath "$PWD/.build/screenshots" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO EMBED_HOME_HELPER=NO test 2>&1 | grep -E 'error:|failed|Executed [0-9]+ tests|TEST (SUCCEEDED|FAILED)|ConnectionApprovalsTests|ClaudeDesktopSettingsTests'

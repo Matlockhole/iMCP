@@ -49,7 +49,14 @@
         /// To add one, add a capture here with a name that says what it shows.
         static let captures: [Capture] = [
             settings("settings-general", pane: .general, title: "General"),
-            settings("settings-clients", pane: .clients, title: "Clients"),
+            settings("settings-clients", pane: .clients, title: "Connections"),
+            Capture(name: "connection-doctor") { model in
+                let sheet = DoctorSheet(server: model, doctor: model.connectionDoctor)
+                let window = NSWindow(contentViewController: NSHostingController(rootView: sheet))
+                window.title = "Connection Doctor"
+                window.isReleasedWhenClosed = false
+                return window
+            },
             // A service with only tools that read.
             settings("settings-photos", service: PhotosService.self, title: "Photos"),
             // "Allow tools that make changes" is off.
@@ -189,6 +196,7 @@
                 let window = NSWindow(contentViewController: controller)
                 window.styleMask = [.titled, .closable, .resizable, .fullSizeContentView]
                 window.toolbarStyle = .unified
+                if name == "settings-clients" { window.setContentSize(NSSize(width: 715, height: 810)) }
                 window.title = title
                 window.isReleasedWhenClosed = false
                 return window
