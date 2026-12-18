@@ -170,4 +170,24 @@ final class ClaudeDesktopSettingsTests: XCTestCase {
             XCTAssertEqual(try Data(contentsOf: url), data)
         }
     }
+
+    func testResetKeyProtectsKnownCredentialsAndRestoresOriginalBytes() throws {
+        let value = ClientCredential.generate()
+        let id = try XCTUnwrap(ClientCredential.identifier(for: value))
+        let env = [ClientCredential.environmentVariable: value, "OTHER": "keep"]
+        let server: [String: Any] = ["command": "app", "env": env]
+        let bytes = try JSONSerialization.data(withJSONObject: ["mcpServers": ["iMCP": server]])
+        try bytes.write(to: url)
+        let report = try ConnectionRepair.inspect(url, format: .standard, command: "app", trusted: [])
+        XCTAssertTrue(report.removableKey)
+        XCTAssertThrowsError(
+            try ConnectionRepair.resetUnknownKey(report, at: url, format: .standard, command: "app", known: [id])
+        )
+        let undo = try ConnectionRepair.resetUnknownKey(report, at: url, format: .standard, command: "app", known: [])
+        let saved = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any]
+        let servers = saved?["mcpServers"] as? [String: [String: Any]]
+        XCTAssertEqual(servers?["iMCP"]?["env"] as? [String: String], ["OTHER": "keep"])
+        try ConnectionRepair.restore(undo)
+        XCTAssertEqual(try Data(contentsOf: url), bytes)
+    }
 }

@@ -20,21 +20,10 @@ enum ClaudeDesktop {
         }
     }
 
-    /// Only inspect a file the user previously selected. Never prompt for access during diagnostics.
-    static func checkConfiguration(command: String, trustedIDs: Set<String>) async -> ClaudeDesktopSettings.Check {
-        await Task.detached(priority: .utility) {
-            guard let url = try? getSecurityScopedConfigURL(),
-                url.startAccessingSecurityScopedResource()
-            else { return ClaudeDesktopSettings.Check.noAccess }
-            defer { url.stopAccessingSecurityScopedResource() }
-            return ClaudeDesktopSettings.check(at: url, command: command, trustedIDs: trustedIDs)
-        }.value
-    }
-
     @MainActor
     static func showConfigurationPanel() {
         do {
-            let bookmarkedURL = try? getSecurityScopedConfigURL()
+            let bookmarkedURL = DoctorApp.claude.selectedURL()
             let configURL = bookmarkedURL ?? URL(fileURLWithPath: configPath)
             let alert = NSAlert()
             alert.messageText = "Set Up iMCP Server"
@@ -57,10 +46,12 @@ enum ClaudeDesktop {
                 log.debug("User clicked Save, updating configuration")
 
                 try updateConfig(at: configURL, hasBookmark: bookmarkedURL != nil) { url in
-                    try ClaudeDesktopSettings.update(
-                        at: url,
-                        command: Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/imcp-server").path
-                    )
+                    let command = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/imcp-server").path
+                    if FileManager.default.fileExists(atPath: url.path) {
+                        try ConnectionDoctor.shared.setUpClaude(at: url, command: command)
+                    } else {
+                        try ClaudeDesktopSettings.update(at: url, command: command)
+                    }
                 }
                 log.notice("Configuration updated successfully")
             } else {
@@ -75,30 +66,6 @@ enum ClaudeDesktop {
             alert.runModal()
         }
     }
-}
-
-private func getSecurityScopedConfigURL() throws -> URL? {
-    log.debug("Attempting to get security-scoped config URL")
-    guard let bookmarkData = UserDefaults.standard.data(forKey: configBookmarkKey) else {
-        log.debug("No bookmark data found in UserDefaults")
-        return nil
-    }
-
-    var isStale = false
-    let url = try URL(
-        resolvingBookmarkData: bookmarkData,
-        options: .withSecurityScope,
-        relativeTo: nil,
-        bookmarkDataIsStale: &isStale
-    )
-
-    if isStale {
-        log.debug("Bookmark data is stale but URL was resolved: \(url.path). Attempting to use it.")
-        // We will still return the URL and let the caller try to use it and refresh the bookmark.
-    }
-
-    log.debug("Successfully retrieved security-scoped URL: \(url.path)")
-    return url
 }
 
 private func saveSecurityScopedAccess(for url: URL) throws {
@@ -139,6 +106,19 @@ private func updateConfig(at url: URL, hasBookmark: Bool, write: (URL) throws ->
         }
     }
 
+    if FileManager.default.fileExists(atPath: url.path) {
+        let open = NSOpenPanel()
+        open.directoryURL = url.deletingLastPathComponent()
+        open.message = "Select the existing Claude Desktop settings to update only the iMCP server path."
+        open.prompt = "Update iMCP"
+        open.allowedContentTypes = [.json]
+        guard open.runModal() == .OK, let selected = open.url,
+            selected.lastPathComponent == "claude_desktop_config.json"
+        else { throw ClaudeDesktop.Error.noLocationSelected }
+        try save(to: selected)
+        return
+    }
+
     let savePanel = NSSavePanel()
     savePanel.message = "Choose where to save the iMCP server settings."
     savePanel.prompt = "Set Up"
@@ -153,9 +133,11 @@ private func updateConfig(at url: URL, hasBookmark: Bool, write: (URL) throws ->
         throw ClaudeDesktop.Error.noLocationSelected
     }
 
+    guard selectedURL.lastPathComponent == "claude_desktop_config.json" else {
+        throw ClaudeDesktop.Error.noLocationSelected
+    }
     try save(to: selectedURL)
 }
-
 
 /// Discovery is presentation only. Trust always comes from the socket approval gate.
 enum DoctorApp: String, CaseIterable, Identifiable, Sendable {
@@ -240,6 +222,22 @@ final class ConnectionDoctor: ObservableObject {
     @Published var note: String?
     private var generation = 0
 
+    func setUpClaude(at url: URL, command: String) throws {
+        guard !writing, url.lastPathComponent == "claude_desktop_config.json" else {
+            throw ConnectionRepair.Failure.unsupported
+        }
+        let report = try ConnectionRepair.inspect(url, format: .standard, command: command, trusted: [])
+        switch report.state {
+        case .missing, .wrongPath:
+            backups[.claude] = try ConnectionRepair.apply(report, at: url, format: .standard, command: command)
+            note = "Claude settings updated. Restart the connection to verify."
+        case .configured, .unknownKey:
+            note = "The Claude server path already matches. No changes were made."
+        case .unsupported:
+            throw ConnectionRepair.Failure.unsupported
+        }
+    }
+
     func select(_ app: DoctorApp) {
         let panel = NSOpenPanel()
         let expected = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(app.relativePath)
@@ -269,6 +267,7 @@ final class ConnectionDoctor: ObservableObject {
         checking = true
         let command = server.serverCommand
         let ids = Set(server.trustedClients.map(\.id))
+        let known = server.knownCredentialIDs
         let status = await server.listenerHealth()
         guard current == generation else { return }
         listener = status
@@ -284,7 +283,9 @@ final class ConnectionDoctor: ObservableObject {
                 files[app] = url
                 guard url.startAccessingSecurityScopedResource() else { continue }
                 defer { url.stopAccessingSecurityScopedResource() }
-                checks[app] = try? ConnectionRepair.inspect(url, format: app.format, command: command, trusted: ids)
+                checks[app] = try? ConnectionRepair.inspect(
+                    url, format: app.format, command: command, trusted: ids, known: known
+                )
             }
             return (files, checks)
         }.value
@@ -295,12 +296,13 @@ final class ConnectionDoctor: ObservableObject {
         checking = false
     }
 
-    func change(_ app: DoctorApp, server: ServerController, undo: Bool) async {
+    func change(_ app: DoctorApp, server: ServerController, undo: Bool, resetKey: Bool = false) async {
         let key = app.sharedConfig
         guard !writing, let url = selected[key] else { return }
         let report = reports[key]
         let backup = backups[key]
         let command = server.serverCommand
+        let known = server.knownCredentialIDs
         writing = true
         defer { writing = false }
         do {
@@ -309,6 +311,14 @@ final class ConnectionDoctor: ObservableObject {
                     throw ConnectionRepair.Failure.changed
                 }
                 defer { url.stopAccessingSecurityScopedResource() }
+                defer {
+                    // Atomic replacement can invalidate the original security-scoped bookmark.
+                    if let bookmark = try? url.bookmarkData(
+                        options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil
+                    ) {
+                        UserDefaults.standard.set(bookmark, forKey: key.bookmark)
+                    }
+                }
                 if undo {
                     guard let backup, backup.url == url else { throw ConnectionRepair.Failure.changed }
                     try ConnectionRepair.restore(backup)
@@ -317,9 +327,18 @@ final class ConnectionDoctor: ObservableObject {
                 guard let report, FileManager.default.isExecutableFile(atPath: command) else {
                     throw ConnectionRepair.Failure.unsupported
                 }
+                if resetKey {
+                    return try ConnectionRepair.resetUnknownKey(
+                        report, at: url, format: key.format, command: command, known: known
+                    )
+                }
                 return try ConnectionRepair.apply(report, at: url, format: key.format, command: command)
             }.value
-            backups[key] = result
+            if let result, let backup, backup.url == url, report?.revision == backup.revision {
+                backups[key] = result.preservingOriginal(from: backup)
+            } else {
+                backups[key] = result
+            }
             note = undo ? "Original settings restored." : "Settings updated. Reconnect in the client to verify the change."
         } catch let error as ConnectionRepair.Failure {
             note = error.localizedDescription

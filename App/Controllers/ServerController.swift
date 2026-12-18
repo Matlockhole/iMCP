@@ -320,6 +320,8 @@ final class ServerController: ObservableObject {
         await networkManager.listenerHealth()
     }
 
+    var knownCredentialIDs: Set<String> { Set(credentials.records.keys) }
+
     var hasPendingSetup: Bool { setupWindow != nil }
 
     func showPendingSetup() {

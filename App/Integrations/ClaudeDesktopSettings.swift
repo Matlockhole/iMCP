@@ -19,21 +19,16 @@ enum ClaudeDesktopSettings {
     /// Examine only the selected server. Never return the config, secrets or parser errors to the UI.
     static func check(at url: URL, command: String, trustedIDs: Set<String>) -> Check {
         do {
-            let config = try read(at: url)
-            let servers = try object(config["mcpServers"], field: "mcpServers")
-            guard let value = servers["iMCP"] else { return .missing }
-            let server = try object(value, field: "iMCP")
-            guard server["command"] as? String == command else { return .wrongCommand }
-            let env = try object(server["env"], field: "env")
-            guard let raw = env[ClientCredential.environmentVariable] else { return .commandMatches }
-            guard let value = raw as? String, let id = ClientCredential.identifier(for: value),
-                trustedIDs.contains(id)
-            else { return .unknownCredential }
-            return .trustedCredential
-        } catch is InvalidObject {
-            return .invalid
-        } catch let error as CocoaError where error.code == .propertyListReadCorrupt {
-            return .invalid
+            let report = try ConnectionRepair.inspect(url, format: .standard, command: command, trusted: trustedIDs)
+            switch report.state {
+            case .missing: return .missing
+            case .wrongPath: return .wrongCommand
+            case .configured: return report.trustedID == nil ? .commandMatches : .trustedCredential
+            case .unknownKey: return .unknownCredential
+            case .unsupported: return .invalid
+            }
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+            return .missing
         } catch {
             return .noAccess
         }
@@ -98,12 +93,17 @@ enum ConnectionRepair {
         let state: State
         let revision: Data
         var trustedID: String?
+        var removableKey = false
     }
 
     struct Undo: Sendable {
         let url: URL
         fileprivate let original: Data
-        fileprivate let revision: Data
+        let revision: Data
+
+        func preservingOriginal(from backup: Undo) -> Undo {
+            Undo(url: url, original: backup.original, revision: revision)
+        }
     }
 
     enum Failure: LocalizedError {
@@ -132,7 +132,9 @@ enum ConnectionRepair {
         return try Data(contentsOf: url)
     }
 
-    static func inspect(_ url: URL, format: Format, command: String, trusted: Set<String>) throws -> Report {
+    static func inspect(
+        _ url: URL, format: Format, command: String, trusted: Set<String>, known: Set<String> = []
+    ) throws -> Report {
         let data = try read(url)
         let revision = digest(data)
         let review = Report(state: .unsupported, revision: revision)
@@ -161,9 +163,11 @@ enum ConnectionRepair {
         }
         let env = entry["env"] as? Object
         if let value = env?[ClientCredential.environmentVariable] {
-            guard let token = value as? String, let id = ClientCredential.identifier(for: token),
-                trusted.contains(id)
+            guard let token = value as? String, let id = ClientCredential.identifier(for: token)
             else { return Report(state: .unknownKey, revision: revision) }
+            guard trusted.contains(id) else {
+                return Report(state: .unknownKey, revision: revision, removableKey: !known.contains(id))
+            }
             return Report(state: .configured, revision: revision, trustedID: id)
         }
         return Report(state: .configured, revision: revision)
@@ -237,6 +241,31 @@ enum ConnectionRepair {
         return Undo(url: url, original: data, revision: digest(updated))
     }
 
+    /// Only remove a literal iMCP key missing from the credential store, never a placeholder or pending key.
+    static func resetUnknownKey(
+        _ report: Report, at url: URL, format: Format, command: String, known: Set<String>
+    ) throws -> Undo {
+        guard report.removableKey, format != .codex else { throw Failure.unsupported }
+        let current = try inspect(url, format: format, command: command, trusted: known, known: known)
+        guard current == report else { throw Failure.changed }
+        let data = try read(url)
+        let key = format == .vscode ? "servers" : "mcpServers"
+        guard digest(data) == report.revision,
+            var root = try JSONSerialization.jsonObject(with: data) as? Object,
+            var servers = root[key] as? Object, var entry = servers["iMCP"] as? Object,
+            var env = entry["env"] as? Object
+        else { throw Failure.changed }
+        env.removeValue(forKey: ClientCredential.environmentVariable)
+        entry["env"] = env
+        servers["iMCP"] = entry
+        root[key] = servers
+        let updated = try JSONSerialization.data(
+            withJSONObject: root, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        )
+        try replace(url, expecting: report.revision, with: updated)
+        return Undo(url: url, original: data, revision: digest(updated))
+    }
+
     static func restore(_ undo: Undo) throws {
         try replace(undo.url, expecting: undo.revision, with: undo.original)
     }
@@ -244,7 +273,8 @@ enum ConnectionRepair {
     private static func replace(_ url: URL, expecting revision: Data, with updated: Data) throws {
         var coordinationError: NSError?
         var failure: Error?
-        NSFileCoordinator().coordinate(writingItemAt: url, options: .forReplacing, error: &coordinationError) { target in
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        coordinator.coordinate(writingItemAt: url, options: .forReplacing, error: &coordinationError) { target in
             do {
                 guard target.standardizedFileURL == url.standardizedFileURL,
                     try digest(read(target)) == revision

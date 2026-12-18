@@ -526,6 +526,7 @@ private struct AppConnectionRow: View {
     @ObservedObject var server: ServerController
     @ObservedObject var doctor: ConnectionDoctor
     @State private var expanded = false
+    @State private var confirmReset = false
 
     private var key: DoctorApp { app.sharedConfig }
     private var report: ConnectionRepair.Report? { doctor.reports[key] }
@@ -554,6 +555,18 @@ private struct AppConnectionRow: View {
                     SessionChecks(items: server.progress(for: id))
                 } else if report.state == .unknownKey {
                     Text("Review IMCP_CLIENT_CREDENTIAL in the client. A signature can also authorize it. Reconnect for a new approval if needed.")
+                    if report.removableKey {
+                        Button("Reset Unknown Key…") { confirmReset = true }
+                            .disabled(doctor.checking || doctor.writing)
+                            .alert("Remove the unrecognized iMCP key?", isPresented: $confirmReset) {
+                                Button("Remove Key", role: .destructive) {
+                                    Task { await doctor.change(app, server: server, undo: false, resetKey: true) }
+                                }
+                                Button("Cancel", role: .cancel) {}
+                            } message: {
+                                Text("This removes only IMCP_CLIENT_CREDENTIAL in the selected file. Reconnect for approval. Undo is available until iMCP quits if the file stays unchanged.")
+                            }
+                    }
                     if server.hasPendingSetup {
                         Button("Show Credential Setup") { server.showPendingSetup() }
                     }
