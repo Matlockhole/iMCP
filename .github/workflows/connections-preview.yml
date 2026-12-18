@@ -5,11 +5,34 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: connections-preview
+  group: connections-preview-intel
   cancel-in-progress: true
 jobs:
+  swift:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Parse all changed Swift sources
+        run: |
+          swift --version
+          swiftc -frontend -parse App/Controllers/*.swift App/Integrations/*.swift App/Views/*.swift App/Screenshots/*.swift Tests/imcp-serverTests/*.swift
+      - name: Run cross-platform approval tests
+        if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/queue/Tests/QueueTests"
+          cp App/Controllers/ConnectionApprovals.swift Tests/imcp-serverTests/ConnectionApprovalsTests.swift "$RUNNER_TEMP/queue/Tests/QueueTests/"
+          cd "$RUNNER_TEMP/queue"
+          cat > Package.swift <<'SWIFT'
+          // swift-tools-version: 6.0
+          import PackageDescription
+          let package = Package(name: "Queue", targets: [.testTarget(name: "QueueTests")], swiftLanguageModes: [.v5])
+          SWIFT
+          swift test
   verify:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 22
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.0.app/Contents/Developer
@@ -51,4 +74,4 @@ jobs:
         if: always()
         run: |
           set -o pipefail
-          xcodebuild -scheme imcp-serverTests -destination 'platform=macOS,arch=arm64' -derivedDataPath "$PWD/.build/screenshots" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO EMBED_HOME_HELPER=NO test 2>&1 | grep -E 'error:|failed|Executed [0-9]+ tests|TEST (SUCCEEDED|FAILED)|ConnectionApprovalsTests|ClaudeDesktopSettingsTests'
+          xcodebuild -scheme imcp-serverTests -destination 'platform=macOS,arch=x86_64' -derivedDataPath "$PWD/.build/screenshots" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO EMBED_HOME_HELPER=NO test 2>&1 | grep -E 'error:|failed|Executed [0-9]+ tests|TEST (SUCCEEDED|FAILED)|ConnectionApprovalsTests|ClaudeDesktopSettingsTests'
