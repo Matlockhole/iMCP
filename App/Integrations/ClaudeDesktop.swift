@@ -222,6 +222,14 @@ final class ConnectionDoctor: ObservableObject {
     @Published var note: String?
     private var generation = 0
 
+    var visibleApps: [DoctorApp] {
+        DoctorApp.allCases.filter { app in
+            if installed[app] != nil { return true }
+            if app == .chatGPT || (app == .codex && installed[.chatGPT] != nil) { return false }
+            return selected[app] != nil
+        }
+    }
+
     func setUpClaude(at url: URL, command: String) throws {
         guard !writing, url.lastPathComponent == "claude_desktop_config.json" else {
             throw ConnectionRepair.Failure.unsupported

@@ -283,11 +283,13 @@ struct ClientsSettingsView<Model: SettingsModel>: View {
     @State private var removing: ClientRecord?
     @State private var refresh = UUID()
 
+    init(model: Model) {
+        self.model = model
+    }
+
     private var live: ServerController? { model as? ServerController }
 
-    private var available: [DoctorApp] {
-        DoctorApp.allCases.filter { doctor.installed[$0] != nil || doctor.selected[$0.sharedConfig] != nil }
-    }
+    private var available: [DoctorApp] { doctor.visibleApps }
 
     private var needsAttention: Bool {
         doctor.listener != .listening || !doctor.executable
@@ -325,6 +327,15 @@ struct ClientsSettingsView<Model: SettingsModel>: View {
                         }
                     }
                     .padding(.vertical, 6)
+                    if live.recentRequests.count >= 3 {
+                        TimelineView(.periodic(from: .now, by: 5)) { context in
+                            let count = live.recentRequests.filter { context.date.timeIntervalSince($0) < 30 }.count
+                            if count >= 3 {
+                                Label("Repeated requests. Finish setup before retrying.", systemImage: "clock")
+                                    .foregroundStyle(.orange)
+                            }
+                        }
+                    }
                     if live.hasPendingSetup {
                         LabeledContent("Credential setup", value: "\(live.waitingRequests) requests waiting")
                         Button("Continue Setup") { live.showPendingSetup() }
@@ -419,6 +430,7 @@ struct ClientsSettingsView<Model: SettingsModel>: View {
         .task(id: refresh) {
             if let live { await doctor.check(live) }
         }
+        .onChange(of: live?.serverStatus) { refresh = UUID() }
         .onChange(of: model.trustedClients.map(\.id)) { refresh = UUID() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             refresh = UUID()
@@ -697,10 +709,8 @@ private struct DoctorSheet: View {
                     SessionChecks(items: Array(server.sessions.values))
                 }
                 Section("App settings") {
-                    ForEach(DoctorApp.allCases) { app in
-                        if doctor.installed[app] != nil || doctor.selected[app.sharedConfig] != nil {
-                            AppConnectionRow(app: app, server: server, doctor: doctor)
-                        }
+                    ForEach(doctor.visibleApps) { app in
+                        AppConnectionRow(app: app, server: server, doctor: doctor)
                     }
                     if doctor.installed.isEmpty && doctor.selected.isEmpty {
                         Text("No supported app detected. Choose an app in Connections to select its settings.")
