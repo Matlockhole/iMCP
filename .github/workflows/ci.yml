@@ -2,7 +2,7 @@ name: CI
 
 on:
     push:
-        branches: ["main"]
+        branches: ["main", "feature/connections-diagnostics"]
     pull_request:
         branches: ["main"]
 
@@ -12,6 +12,7 @@ permissions:
 
 jobs:
     build:
+        if: github.ref != 'refs/heads/feature/connections-diagnostics'
         name: Build on macOS ${{ matrix.macos }} with Xcode ${{ matrix.xcode }}
         runs-on: ${{ matrix.runner }}
         env:
@@ -89,3 +90,22 @@ jobs:
               run: |
                   find ~/Library/Developer/Xcode/DerivedData \
                       -type d -name "ModuleCache.noindex" -prune -exec rm -rf {} +
+
+    connections-preview:
+        if: github.ref == 'refs/heads/feature/connections-diagnostics'
+        runs-on: macos-26
+        permissions:
+            contents: read
+        timeout-minutes: 18
+        steps:
+            - uses: actions/checkout@v6
+              with:
+                  persist-credentials: false
+            - run: xcodebuild -version
+            - name: Parse Swift changes
+              run: xcrun swiftc -frontend -parse App/Controllers/*.swift App/Integrations/*.swift App/Views/*.swift Tests/imcp-serverTests/*.swift
+            - name: Build preview
+              run: xcodebuild -quiet -scheme iMCP -configuration Debug -destination 'platform=macOS' CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO HELPER_CODE_SIGNING_ALLOWED=NO build
+            - name: Run unit tests
+              if: success() || failure()
+              run: xcodebuild -quiet -scheme imcp-serverTests -destination 'platform=macOS' CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO test
