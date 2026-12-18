@@ -262,6 +262,12 @@ enum ServiceRegistry {
     }
 }
 
+/// Observations from the admitted socket, never from a client's self-reported name.
+struct SessionProgress: Sendable {
+    var initialized = false
+    var listedTools: Int?
+}
+
 enum ListenerHealth: Sendable, Equatable {
     case disabled, stopped, unavailable, listening
 }
@@ -283,6 +289,28 @@ final class ServerController: ObservableObject {
     @Published private(set) var lastAuthentication: [String: Date] = [:]
     @Published private(set) var lastUnknownCredential: Date?
     @Published private(set) var waitingRequests = 0
+    @Published private(set) var sessions: [UUID: SessionProgress] = [:]
+    @Published private(set) var recentRequests: [Date] = []
+
+    func progress(for id: String) -> [SessionProgress] {
+        let ids = credentialSessions.connections[id] ?? []
+        return ids.compactMap { sessions[$0] }
+    }
+
+    private func observeSession(_ id: UUID, _ event: ServerNetworkManager.Activity) {
+        switch event {
+        case .admitted:
+            sessions[id] = SessionProgress()
+        case .initialized:
+            sessions[id]?.initialized = true
+        case .listed(let count):
+            sessions[id]?.listedTools = count
+        }
+    }
+
+    func retryListener() async {
+        await networkManager.retryListener()
+    }
 
     func sessionCount(for id: String) -> Int {
         credentialSessions.connections[id]?.count ?? 0
@@ -602,6 +630,7 @@ final class ServerController: ObservableObject {
     /// Releases what the app holds for a connection that closed.
     private func connectionClosed(_ connectionID: UUID) {
         objectWillChange.send()
+        sessions[connectionID] = nil
         credentialSessions.remove(connectionID)
         cancelApproval(for: connectionID)
         PhotosService.removeReferenceFiles(for: connectionID)
@@ -640,6 +669,9 @@ final class ServerController: ObservableObject {
             // Register the approval handler before listening on the socket.
             // Otherwise the first connection after launch is rejected
             // immediately because the handler is still nil.
+            await networkManager.setActivityHandler { [weak self] id, event in
+                await self?.observeSession(id, event)
+            }
             await networkManager.setConnectionClosedHandler { [weak self] connectionID in
                 await self?.connectionClosed(connectionID)
             }
@@ -767,6 +799,8 @@ final class ServerController: ObservableObject {
             }
         }
 
+        let now = Date()
+        recentRequests = Array(recentRequests.filter { now.timeIntervalSince($0) < 30 }.suffix(9)) + [now]
         if request.hasUnrecognizedCredential {
             lastUnknownCredential = Date()
             log.notice("Client \(clientName) presented a credential that iMCP didn't issue or revoked")
@@ -1050,6 +1084,26 @@ actor ServerNetworkManager {
     /// so that its approval dialog and its record of the credential it used are released.
     typealias ConnectionClosedHandler = @Sendable (UUID) async -> Void
     private var connectionClosedHandler: ConnectionClosedHandler?
+
+    enum Activity: Sendable {
+        case admitted, initialized, listed(Int)
+    }
+
+    private var activityHandler: (@Sendable (UUID, Activity) async -> Void)?
+
+    func setActivityHandler(_ handler: @escaping @Sendable (UUID, Activity) async -> Void) {
+        activityHandler = handler
+    }
+
+    private func observe(_ id: UUID, _ event: Activity) async {
+        guard connections[id] != nil, !removedConnections.contains(id) else { return }
+        await activityHandler?(id, event)
+    }
+
+    func retryListener() {
+        guard isEnabledState, isRunningState else { return }
+        checkListener()
+    }
 
     private let services = ServiceRegistry.services
     private var serviceBindings: [String: Binding<Bool>] = [:]
@@ -1394,6 +1448,12 @@ actor ServerNetworkManager {
         client: ToolCallClient,
         gate: ConnectionApprovalGate
     ) async {
+        await observe(connectionID, .admitted)
+        await server.onNotification(InitializedNotification.self) { [weak self] _ in
+            guard await gate.isApproved else { return }
+            await self?.observe(connectionID, .initialized)
+        }
+
         await server.withApprovedMethodHandler(ListPrompts.self, gate: gate) { _ in
             log.debug("Handling ListPrompts request for \(connectionID)")
             return ListPrompts.Result(prompts: [])
@@ -1433,6 +1493,7 @@ actor ServerNetworkManager {
             }
 
             log.info("Returning \(tools.count) available tools for \(connectionID)")
+            await self.observe(connectionID, .listed(tools.count))
             return ListTools.Result(tools: tools)
         }
 
