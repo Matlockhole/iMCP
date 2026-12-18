@@ -105,7 +105,7 @@ struct SettingsView<Model: SettingsModel>: View {
             ) {
                 Label("General", systemImage: "gearshape")
                     .tag(SettingsPane.general)
-                Label("Clients", systemImage: "app.connected.to.app.below.fill")
+                Label("Connections", systemImage: "app.connected.to.app.below.fill")
                     .tag(SettingsPane.clients)
 
                 Section("Services") {
@@ -278,6 +278,69 @@ struct GeneralSettingsView<Model: SettingsModel>: View {
 struct ClientsSettingsView<Model: SettingsModel>: View {
     @ObservedObject var model: Model
     @State private var isConfirmingRemoveAll = false
+    @State private var refreshID = UUID()
+    @State private var listener: ListenerHealth?
+    @State private var executable: Bool?
+    @State private var configuration: ClaudeDesktopSettings.Check?
+    @State private var checkedAt: Date?
+
+    private var live: ServerController? { model as? ServerController }
+
+    private var listenerDescription: String {
+        switch listener {
+        case .disabled: return "Server disabled. Enable it in the menu bar."
+        case .stopped: return "Server stopped."
+        case .unavailable: return "Socket unavailable. Check for another copy of iMCP."
+        case .listening: return "Listening on the local socket"
+        case nil: return "Checking the local socket…"
+        }
+    }
+
+    private var configurationDescription: String {
+        switch configuration {
+        case .missing: return "No iMCP entry in the selected file."
+        case .invalid: return "Invalid configuration. Check the JSON before setup."
+        case .wrongCommand: return "Server path differs. Review the entry or run setup again."
+        case .commandMatches: return "Server path matches. No credential set. Signature approval is available."
+        case .trustedCredential: return "Server path and trusted credential match."
+        case .unknownCredential: return "Unrecognized credential. Review the client’s iMCP environment."
+        case .noAccess: return "No readable configuration selected. Status unknown."
+        case nil: return "Checking the selected configuration…"
+        }
+    }
+
+    private func checkConnections() async {
+        guard let live else { return }
+        let command = model.serverCommand
+        let ids = Set(model.trustedClients.map(\.id))
+        let status = await live.listenerHealth()
+        guard !Task.isCancelled else { return }
+        listener = status
+        executable = FileManager.default.isExecutableFile(atPath: command)
+        let result = await ClaudeDesktop.checkConfiguration(command: command, trustedIDs: ids)
+        guard !Task.isCancelled else { return }
+        configuration = result
+        checkedAt = Date()
+    }
+
+    @ViewBuilder
+    private func sessionDetails(_ client: ClientRecord) -> some View {
+        if let live {
+            let count = live.sessionCount(for: client.id)
+            if live.awaitingCredential.contains(client.id) {
+                Label("Waiting for first credential use", systemImage: "clock")
+                    .foregroundStyle(.orange)
+            } else if count > 0 {
+                Label("Open sessions: \(count)", systemImage: "link")
+                    .foregroundStyle(.green)
+            } else {
+                Text("No open session").foregroundStyle(.secondary)
+            }
+            if let date = live.lastAuthentication[client.id] {
+                Text("Last automatic approval: \(date.formatted())")
+            }
+        }
+    }
 
     var body: some View {
         let serverCommand = model.serverCommand
@@ -285,27 +348,29 @@ struct ClientsSettingsView<Model: SettingsModel>: View {
         let legacyTrustedClientNames = model.legacyTrustedClientNames
 
         Form {
-            Section("Connect a Client") {
-                LabeledContent {
-                    Button("Set Up…") {
-                        ClaudeDesktop.showConfigurationPanel()
+            if let live {
+                Section("Diagnostics") {
+                    LabeledContent {
+                        Button("Check Again") { refreshID = UUID() }
+                    } label: {
+                        Label(listenerDescription, systemImage: "network")
+                        if let checkedAt {
+                            Text("Last checked: \(checkedAt.formatted())")
+                        }
                     }
-                } label: {
-                    Text("Claude Desktop")
-                    Text("Adds iMCP to the MCP servers in Claude Desktop's configuration file.")
-                }
-
-                LabeledContent {
-                    Button("Copy") {
-                        let pasteboard = NSPasteboard.general
-                        pasteboard.clearContents()
-                        pasteboard.setString(serverCommand, forType: .string)
-                        _ = NSSound.play(.pop)
+                    if let executable, !executable {
+                        Label("Server executable missing or inaccessible", systemImage: "exclamationmark.triangle")
                     }
-                } label: {
-                    Text("Server Command")
-                    Text(serverCommand)
-                        .textSelection(.enabled)
+                    if live.hasPendingSetup {
+                        Button("Show Credential Setup") { live.showPendingSetup() }
+                    }
+                    if live.waitingRequests > 0 {
+                        Text("Requests waiting for approval: \(live.waitingRequests)")
+                    }
+                    if let date = live.lastUnknownCredential {
+                        Text("Last unrecognized credential: \(date.formatted())")
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
 
@@ -328,7 +393,8 @@ struct ClientsSettingsView<Model: SettingsModel>: View {
                             }
                         } label: {
                             let since = client.issuedAt.formatted(date: .abbreviated, time: .omitted)
-                            Text(client.displayName)
+                            Text(client.displayName).bold()
+                            sessionDetails(client)
                             if let signature = client.signature {
                                 // The verified publisher, not the name that the client reported.
                                 Text(signature.publisher ?? "Team \(signature.team)")
@@ -341,17 +407,11 @@ struct ClientsSettingsView<Model: SettingsModel>: View {
                     }
                 }
             } header: {
-                Text("Trusted Clients")
+                Text("Trusted Connections")
             } footer: {
                 VStack(alignment: .trailing) {
-                    // Two paragraphs, each its own text, so that VoiceOver reads both.
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("Trusted clients connect without asking for approval.")
-                        Text(
-                            "iMCP trusts an app’s signature or a credential in the client’s MCP settings. Removing an entry ends the connections it approved. A client with another trusted entry can reconnect without asking."
-                        )
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    Text("Removing trust closes its sessions. Other trusted entries can still authorize connections.")
+                        .frame(maxWidth: .infinity, alignment: .leading)
 
                     if !trustedClients.isEmpty || !legacyTrustedClientNames.isEmpty {
                         Button("Remove All…") {
@@ -379,9 +439,49 @@ struct ClientsSettingsView<Model: SettingsModel>: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
+
+            Section("Add a Connection") {
+                LabeledContent {
+                    Button("Set Up…") {
+                        ClaudeDesktop.showConfigurationPanel()
+                        refreshID = UUID()
+                    }
+                } label: {
+                    Label("Claude Desktop", systemImage: "desktopcomputer")
+                    if live != nil {
+                        Text(configurationDescription)
+                    }
+                }
+
+                DisclosureGroup("Codex and ChatGPT") {
+                    Text("They share the Codex configuration. Add iMCP once in MCP settings using the server command below, then restart the connection.")
+                    Text("For the Codex CLI, run this command if iMCP is not yet configured:")
+                    Text("codex mcp add iMCP -- '\(serverCommand.replacingOccurrences(of: "'", with: "'\\''"))'")
+                        .font(.callout.monospaced())
+                        .textSelection(.enabled)
+                }
+
+                LabeledContent {
+                    Button("Copy") {
+                        let pasteboard = NSPasteboard.general
+                        pasteboard.clearContents()
+                        pasteboard.setString(serverCommand, forType: .string)
+                        _ = NSSound.play(.pop)
+                    }
+                } label: {
+                    Text("Server Command")
+                    Text(serverCommand)
+                        .textSelection(.enabled)
+                }
+            }
         }
         .formStyle(.grouped)
-        .navigationTitle("Clients")
+        .navigationTitle("Connections")
+        .task(id: refreshID) { await checkConnections() }
+        .onChange(of: model.trustedClients.map(\.id)) { refreshID = UUID() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            refreshID = UUID()
+        }
         .alert("Remove All Trusted Clients?", isPresented: $isConfirmingRemoveAll) {
             Button("Remove All", role: .destructive) {
                 model.resetTrustedClients()

@@ -18,6 +18,28 @@ final class ClaudeDesktopSettingsTests: XCTestCase {
         try ClaudeDesktopSettings.update(at: url, command: "/fixture/imcp-server")
     }
 
+    func testDiagnosticsNeverWriteOrRequireACredentialForSignatureSetup() throws {
+        let path = "/fixture/imcp-server"
+        XCTAssertEqual(ClaudeDesktopSettings.check(at: url, command: path, trustedIDs: []), .missing)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        try update()
+        let before = try Data(contentsOf: url)
+        XCTAssertEqual(ClaudeDesktopSettings.check(at: url, command: path, trustedIDs: []), .commandMatches)
+        XCTAssertEqual(ClaudeDesktopSettings.check(at: url, command: "old", trustedIDs: []), .wrongCommand)
+        XCTAssertEqual(try Data(contentsOf: url), before)
+    }
+
+    func testDiagnosticsRequireTheConfiguredCredentialToMatch() throws {
+        let credential = ClientCredential.generate()
+        let id = try XCTUnwrap(ClientCredential.identifier(for: credential))
+        let server = ["command": "app", "env": [ClientCredential.environmentVariable: credential]] as [String: Any]
+        let data = try JSONSerialization.data(withJSONObject: ["mcpServers": ["iMCP": server]])
+        try data.write(to: url)
+        XCTAssertEqual(ClaudeDesktopSettings.check(at: url, command: "app", trustedIDs: []), .unknownCredential)
+        XCTAssertEqual(ClaudeDesktopSettings.check(at: url, command: "app", trustedIDs: [id]), .trustedCredential)
+        XCTAssertEqual(try Data(contentsOf: url), data)
+    }
+
     func testMissingFileCreatesPrivateSettingsWithoutCredential() throws {
         try update()
 

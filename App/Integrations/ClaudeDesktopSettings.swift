@@ -11,6 +11,33 @@ enum ClaudeDesktopSettings {
         }
     }
 
+    enum Check: Equatable, Sendable {
+        case noAccess, invalid, missing, wrongCommand, commandMatches, trustedCredential, unknownCredential
+    }
+
+    /// Examine only the selected server. Never return the config, secrets or parser errors to the UI.
+    static func check(at url: URL, command: String, trustedIDs: Set<String>) -> Check {
+        do {
+            let config = try read(at: url)
+            let servers = try object(config["mcpServers"], field: "mcpServers")
+            guard let value = servers["iMCP"] else { return .missing }
+            let server = try object(value, field: "iMCP")
+            guard server["command"] as? String == command else { return .wrongCommand }
+            let env = try object(server["env"], field: "env")
+            guard let raw = env[ClientCredential.environmentVariable] else { return .commandMatches }
+            guard let value = raw as? String, let id = ClientCredential.identifier(for: value),
+                trustedIDs.contains(id)
+            else { return .unknownCredential }
+            return .trustedCredential
+        } catch is InvalidObject {
+            return .invalid
+        } catch let error as CocoaError where error.code == .propertyListReadCorrupt {
+            return .invalid
+        } catch {
+            return .noAccess
+        }
+    }
+
     /// Reads the selected destination after the setup and save panels have closed.
     ///
     /// iMCP trusts Claude Desktop by its code signature, so it writes no credential.

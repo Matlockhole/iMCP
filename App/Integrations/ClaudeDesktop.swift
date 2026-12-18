@@ -19,6 +19,17 @@ enum ClaudeDesktop {
         }
     }
 
+    /// Only inspect a file the user previously selected. Never prompt for access during diagnostics.
+    static func checkConfiguration(command: String, trustedIDs: Set<String>) async -> ClaudeDesktopSettings.Check {
+        await Task.detached(priority: .utility) {
+            guard let url = try? getSecurityScopedConfigURL(),
+                url.startAccessingSecurityScopedResource()
+            else { return ClaudeDesktopSettings.Check.noAccess }
+            defer { url.stopAccessingSecurityScopedResource() }
+            return ClaudeDesktopSettings.check(at: url, command: command, trustedIDs: trustedIDs)
+        }.value
+    }
+
     @MainActor
     static func showConfigurationPanel() {
         do {
