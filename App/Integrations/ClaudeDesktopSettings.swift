@@ -133,7 +133,11 @@ enum ConnectionRepair {
     }
 
     static func inspect(
-        _ url: URL, format: Format, command: String, trusted: Set<String>, known: Set<String> = []
+        _ url: URL,
+        format: Format,
+        command: String,
+        trusted: Set<String>,
+        known: Set<String> = []
     ) throws -> Report {
         let data = try read(url)
         let revision = digest(data)
@@ -226,7 +230,10 @@ enum ConnectionRepair {
         entry["command"] = command
         servers["iMCP"] = entry
         root[key] = servers
-        return try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+        return try JSONSerialization.data(
+            withJSONObject: root,
+            options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        )
     }
 
     /// Keep a byte-for-byte, session-only backup. Never put secrets into preferences or sidecar files.
@@ -243,7 +250,11 @@ enum ConnectionRepair {
 
     /// Only remove a literal iMCP key missing from the credential store, never a placeholder or pending key.
     static func resetUnknownKey(
-        _ report: Report, at url: URL, format: Format, command: String, known: Set<String>
+        _ report: Report,
+        at url: URL,
+        format: Format,
+        command: String,
+        known: Set<String>
     ) throws -> Undo {
         guard report.removableKey, format != .codex else { throw Failure.unsupported }
         let current = try inspect(url, format: format, command: command, trusted: known, known: known)
@@ -260,7 +271,8 @@ enum ConnectionRepair {
         servers["iMCP"] = entry
         root[key] = servers
         let updated = try JSONSerialization.data(
-            withJSONObject: root, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+            withJSONObject: root,
+            options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         )
         try replace(url, expecting: report.revision, with: updated)
         return Undo(url: url, original: data, revision: digest(updated))

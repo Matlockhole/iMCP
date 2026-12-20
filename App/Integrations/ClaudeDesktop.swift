@@ -202,10 +202,14 @@ enum DoctorApp: String, CaseIterable, Identifiable, Sendable {
     func selectedURL() -> URL? {
         guard let data = UserDefaults.standard.data(forKey: bookmark) else { return nil }
         var stale = false
-        guard let url = try? URL(
-            resolvingBookmarkData: data, options: [.withSecurityScope, .withoutUI, .withoutMounting],
-            relativeTo: nil, bookmarkDataIsStale: &stale
-        ), !stale, url.lastPathComponent == (relativePath as NSString).lastPathComponent else { return nil }
+        guard
+            let url = try? URL(
+                resolvingBookmarkData: data,
+                options: [.withSecurityScope, .withoutUI, .withoutMounting],
+                relativeTo: nil,
+                bookmarkDataIsStale: &stale
+            ), !stale, url.lastPathComponent == (relativePath as NSString).lastPathComponent
+        else { return nil }
         return url
     }
 }
@@ -321,7 +325,8 @@ final class ConnectionDoctor: ObservableObject {
         let panel = NSOpenPanel()
         let expected = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(app.relativePath)
         panel.directoryURL = expected.deletingLastPathComponent()
-        panel.message = "Select \(app.rawValue)’s \(expected.lastPathComponent) for diagnostics. Selecting it won’t edit it."
+        panel.message =
+            "Select \(app.rawValue)’s \(expected.lastPathComponent) for diagnostics. Selecting it won’t edit it."
         panel.prompt = "Check"
         panel.showsHiddenFiles = true
         panel.canChooseDirectories = false
@@ -332,7 +337,11 @@ final class ConnectionDoctor: ObservableObject {
             return
         }
         do {
-            let bookmark = try url.bookmarkData(options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil)
+            let bookmark = try url.bookmarkData(
+                options: .withSecurityScope,
+                includingResourceValuesForKeys: nil,
+                relativeTo: nil
+            )
             UserDefaults.standard.set(bookmark, forKey: app.bookmark)
             note = nil
         } catch {
@@ -345,7 +354,7 @@ final class ConnectionDoctor: ObservableObject {
             let model = ConnectionDoctor()
             model.listener = .listening
             model.executable = true
-            model.catalog = Set((1...29).map { "example_\($0)" })
+            model.catalog = Set((1 ... 29).map { "example_\($0)" })
             model.accessChecks = [
                 .init(id: "CalendarService", name: "Calendar", status: .granted),
                 .init(id: "ContactsService", name: "Contacts", status: .granted),
@@ -382,9 +391,11 @@ final class ConnectionDoctor: ObservableObject {
         accessChecks = server.computedServiceConfigs.compactMap { ServiceAccessCheck.inspect($0) }
         listener = status
         executable = FileManager.default.isExecutableFile(atPath: command)
-        installed = Dictionary(uniqueKeysWithValues: DoctorApp.allCases.compactMap { app in
-            app.installedURL.map { (app, $0) }
-        })
+        installed = Dictionary(
+            uniqueKeysWithValues: DoctorApp.allCases.compactMap { app in
+                app.installedURL.map { (app, $0) }
+            }
+        )
         let results = await Task.detached(priority: .utility) {
             var files: [DoctorApp: URL] = [:]
             var checks: [DoctorApp: ConnectionRepair.Report] = [:]
@@ -394,7 +405,11 @@ final class ConnectionDoctor: ObservableObject {
                 guard url.startAccessingSecurityScopedResource() else { continue }
                 defer { url.stopAccessingSecurityScopedResource() }
                 checks[app] = try? ConnectionRepair.inspect(
-                    url, format: app.format, command: command, trusted: ids, known: known
+                    url,
+                    format: app.format,
+                    command: command,
+                    trusted: ids,
+                    known: known
                 )
             }
             return (files, checks)
@@ -408,8 +423,9 @@ final class ConnectionDoctor: ObservableObject {
 
     func requestAccess(_ item: ServiceAccessCheck, on model: any SettingsModel) async {
         guard let server = model as? ServerController, !writing, !checking,
-              let config = server.computedServiceConfigs.first(where: { $0.id == item.id }),
-              ServiceAccessCheck.inspect(config)?.status == .notRequested else { return }
+            let config = server.computedServiceConfigs.first(where: { $0.id == item.id }),
+            ServiceAccessCheck.inspect(config)?.status == .notRequested
+        else { return }
         writing = true
         defer { writing = false }
         do {
@@ -439,7 +455,9 @@ final class ConnectionDoctor: ObservableObject {
                 defer {
                     // Atomic replacement can invalidate the original security-scoped bookmark.
                     if let bookmark = try? url.bookmarkData(
-                        options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil
+                        options: .withSecurityScope,
+                        includingResourceValuesForKeys: nil,
+                        relativeTo: nil
                     ) {
                         UserDefaults.standard.set(bookmark, forKey: key.bookmark)
                     }
@@ -454,7 +472,11 @@ final class ConnectionDoctor: ObservableObject {
                 }
                 if resetKey {
                     return try ConnectionRepair.resetUnknownKey(
-                        report, at: url, format: key.format, command: command, known: known
+                        report,
+                        at: url,
+                        format: key.format,
+                        command: command,
+                        known: known
                     )
                 }
                 return try ConnectionRepair.apply(report, at: url, format: key.format, command: command)
@@ -464,7 +486,8 @@ final class ConnectionDoctor: ObservableObject {
             } else {
                 backups[key] = result
             }
-            note = undo ? "Original settings restored." : "Settings updated. Reconnect in the client to verify the change."
+            note =
+                undo ? "Original settings restored." : "Settings updated. Reconnect in the client to verify the change."
         } catch let error as ConnectionRepair.Failure {
             note = error.localizedDescription
         } catch {
