@@ -1,43 +1,98 @@
-name: Preview Swift formatting
+name: CI
+
 on:
     push:
-        branches: ["ci/branch-check-20261220"]
+        branches: ["**"]
+    workflow_dispatch:
+    pull_request:
+        branches: ["main"]
+
 permissions:
     contents: read
+
 jobs:
-    format:
+    build:
+        name: ${{ matrix.source.branch }} · Build on macOS ${{ matrix.platform.macos }} with Xcode ${{ matrix.platform.xcode }}
+        runs-on: ${{ matrix.platform.runner }}
+        env:
+            DEVELOPER_DIR: "/Applications/Xcode_${{ matrix.platform.xcode }}.app/Contents/Developer"
         strategy:
             fail-fast: false
             matrix:
-                include:
-                    - branch: "feature/connections-diagnostics"
-                      sha: "d08b97a4863c7d74fb5d340eee0b3664b34dc7e7"
-                      files: "App/Integrations/ClaudeDesktop.swift App/Integrations/ClaudeDesktopSettings.swift App/Views/SettingsView.swift Tests/imcp-serverTests/ClaudeDesktopSettingsTests.swift"
-                    - branch: "integration/connections-1.10.0"
-                      sha: "cb2a94c0508f8b33f4c528b85f4e735895ee3ec7"
-                      files: "App/Screenshots/Fixtures.swift App/Integrations/ClaudeDesktop.swift App/Integrations/ClaudeDesktopSettings.swift App/Views/SettingsView.swift Tests/imcp-serverTests/ClaudeDesktopSettingsTests.swift"
-        name: ${{ matrix.branch }}
-        runs-on: macos-26
-        env:
-            DEVELOPER_DIR: /Applications/Xcode_26.0.app/Contents/Developer
+                source:
+                    - { branch: "feature/connections-diagnostics", sha: "0e69f7a888701096cdef515ddf55ae37e13867ae" }
+                    - { branch: "integration/connections-1.10.0", sha: "491104ad98cdd8656ab47c846ee0676ab7e3d6e7" }
+                platform:
+                    - { macos: "26", xcode: "26.0", runner: macos-26 }
+                    - { macos: "27", xcode: "27.0", runner: xcode-27 }
+        timeout-minutes: 25
         steps:
-            - uses: actions/checkout@v6
+            - name: Checkout code
+              uses: actions/checkout@v6
               with:
-                  ref: ${{ matrix.sha }}
+                  ref: ${{ matrix.source.sha }}
                   persist-credentials: false
-            - name: Preview formatter output and verify whitespace
+
+            - name: Check the release ZIP checksum
+              run: /bin/bash Tests/release-checksum.sh
+
+            # Key the cache on the exact Xcode build,
+            # so a runner image update can't restore module files
+            # compiled against an older toolchain.
+            - name: Read Xcode build number
+              if: ${{ !cancelled() }}
+              id: xcode
+              run: echo "build=$(xcodebuild -version | awk '/Build version/ {print $3}')" >> "${GITHUB_OUTPUT}"
+
+            - name: Cache Xcode build artifacts
+              if: ${{ !cancelled() }}
+              uses: actions/cache@v5
+              with:
+                  path: |
+                      ~/Library/Developer/Xcode/DerivedData
+                      !~/Library/Developer/Xcode/DerivedData/ModuleCache.noindex
+                      ~/Library/Caches/org.swift.swiftpm
+                  # Bump the version when a saved cache is known to be bad.
+                  # v2: Xcode 26.0 and 26.0.1 share build 17A400, so the archives saved
+                  # with the Helper's module cache inside still match the old key.
+                  key: ${{ runner.os }}-xcode-${{ steps.xcode.outputs.build }}-derived-v2-${{ hashFiles('**/Package.resolved') }}
+                  restore-keys: |
+                      ${{ runner.os }}-xcode-${{ steps.xcode.outputs.build }}-derived-v2-
+
+            - name: Lint
+              if: ${{ !cancelled() }}
+              run: swift format lint --strict --recursive .
+
+            - name: Build
+              if: ${{ !cancelled() }}
               run: |
-                  echo "TREE=$(git rev-parse HEAD^{tree})"
-                  swift format --in-place ${{ matrix.files }}
-                  git diff --check
-                  python3 - <<'PY'
-                  import subprocess, base64, pathlib
-                  for p in subprocess.check_output(['git','diff','--name-only']).decode().splitlines():
-                      old = subprocess.check_output(['git','show','HEAD:'+p])
-                      new = pathlib.Path(p).read_bytes()
-                      assert b''.join(old.split()) == b''.join(new.split()), p
-                  diff = subprocess.check_output(['git','diff','-U1'])
-                  for i in range(0,len(diff),2048):
-                      print("PATCH64="+base64.b64encode(diff[i:i+2048]).decode())
-                  PY
-                  swift format lint --strict --recursive .
+                  xcodebuild -quiet \
+                      -scheme iMCP \
+                      -configuration Debug \
+                      -destination "platform=macOS" \
+                      CODE_SIGNING_ALLOWED=NO \
+                      CODE_SIGNING_REQUIRED=NO \
+                      HELPER_CODE_SIGNING_ALLOWED=NO \
+                      build
+
+            - name: Test
+              if: ${{ !cancelled() }}
+              run: |
+                  xcodebuild -quiet \
+                      -scheme imcp-serverTests \
+                      -destination "platform=macOS" \
+                      CODE_SIGNING_ALLOWED=NO \
+                      CODE_SIGNING_REQUIRED=NO \
+                      test
+
+            # The cache action's exclude pattern has not kept the module cache out of
+            # the archive, and runner images with the same Xcode build can differ in
+            # toolchain file timestamps, which makes a restored module cache fatal.
+            # The Helper target keeps a second module cache under
+            # DerivedData/.../HelperDerivedData, so remove every module cache under
+            # DerivedData before the job saves the cache.
+            - name: Drop the module cache before saving
+              if: always()
+              run: |
+                  find ~/Library/Developer/Xcode/DerivedData \
+                      -type d -name "ModuleCache.noindex" -prune -exec rm -rf {} +
