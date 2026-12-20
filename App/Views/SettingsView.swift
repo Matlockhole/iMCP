@@ -402,7 +402,10 @@ struct ClientsSettingsView<Model: SettingsModel>: View {
             func rank(_ item: ConnectionItem) -> Int {
                 if item.clients.contains(where: { connectedIDs.contains($0.id) }) { return 0 }
                 if let app = item.app, let report = reports[app.sharedConfig],
-                    report.state != .configured { return 1 }
+                    report.state != .configured
+                {
+                    return 1
+                }
                 return item.clients.isEmpty ? 3 : 2
             }
             let left = rank(lhs)
@@ -529,7 +532,9 @@ struct ClientsSettingsView<Model: SettingsModel>: View {
                                     Button("Remove") { model.removeLegacyTrustedClient(name) }
                                 }
                             }
-                            Text("Removing trust closes its sessions. Other trusted entries can still authorize connections.")
+                            Text(
+                                "Removing trust closes its sessions. Other trusted entries can still authorize connections."
+                            )
                             Button("Remove All Trust…", role: .destructive) { confirmingReset = true }
                         }.padding(.top, 8)
                     }
@@ -596,7 +601,8 @@ private struct DoctorCheck: View {
     let passed: Bool?
 
     var body: some View {
-        let icon = passed == nil ? "circle.dotted" : passed == true ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
+        let icon =
+            passed == nil ? "circle.dotted" : passed == true ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
         HStack {
             Image(systemName: icon)
                 .foregroundStyle(passed == nil ? Color.secondary : passed == true ? Color.green : Color.orange)
@@ -617,8 +623,10 @@ private struct SessionChecks: View {
             let item = items[index]
             if items.count > 1 { Text("Session \(index + 1)").font(.headline) }
             DoctorCheck(title: "Connection admitted", passed: true)
-            DoctorCheck(title: item.initialized ? "MCP initialized" : "Waiting for MCP initialization",
-                        passed: item.initialized ? true : nil)
+            DoctorCheck(
+                title: item.initialized ? "MCP initialized" : "Waiting for MCP initialization",
+                passed: item.initialized ? true : nil
+            )
             if let count = item.listedTools {
                 DoctorCheck(title: "Last tool listing: \(count) tools", passed: count > 0)
             } else {
@@ -659,7 +667,9 @@ private struct ConnectionRow<Model: SettingsModel>: View {
         if let app = item.app, report == nil, doctor.selected[app.sharedConfig] != nil {
             return "Settings unavailable"
         }
-        if diagnostic && report != nil { return report?.trustedID == nil ? "Server path matches" : "Path and key match" }
+        if diagnostic && report != nil {
+            return report?.trustedID == nil ? "Server path matches" : "Path and key match"
+        }
         if item.clients.count > 1 { return "\(item.clients.count) trusted entries" }
         if let client = item.clients.first {
             if let signature = client.signature { return signature.publisher ?? "Verified signature" }
@@ -681,7 +691,11 @@ private struct ConnectionRow<Model: SettingsModel>: View {
                     expanded.toggle()
                 } label: {
                     HStack(spacing: 10) {
-                        ConnectionIcon(item: item, url: item.app.flatMap { doctor.installed[$0] }, size: diagnostic ? 28 : 34)
+                        ConnectionIcon(
+                            item: item,
+                            url: item.app.flatMap { doctor.installed[$0] },
+                            size: diagnostic ? 28 : 34
+                        )
                         VStack(alignment: .leading, spacing: 2) {
                             Text(item.name).fontWeight(.semibold).lineLimit(1)
                             Text(subtitle).font(.callout)
@@ -695,7 +709,9 @@ private struct ConnectionRow<Model: SettingsModel>: View {
                 .buttonStyle(.plain)
                 .accessibilityHint("Show or hide details")
                 action
-                Button { expanded.toggle() } label: {
+                Button {
+                    expanded.toggle()
+                } label: {
                     Image(systemName: expanded ? "chevron.down" : "chevron.right")
                         .font(.caption.bold()).foregroundStyle(.secondary).frame(width: 14, height: 22)
                 }
@@ -725,10 +741,14 @@ private struct ConnectionRow<Model: SettingsModel>: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, diagnostic ? 8 : 10)
-        .alert("Remove Trust?", isPresented: Binding(
-            get: { removing != nil },
-            set: { if !$0 { removing = nil } }
-        ), presenting: removing) { client in
+        .alert(
+            "Remove Trust?",
+            isPresented: Binding(
+                get: { removing != nil },
+                set: { if !$0 { removing = nil } }
+            ),
+            presenting: removing
+        ) { client in
             Button("Remove", role: .destructive) { server.removeTrustedClient(client) }
             Button("Cancel", role: .cancel) {}
         } message: { client in
@@ -742,10 +762,13 @@ private struct ConnectionRow<Model: SettingsModel>: View {
                 Task { await doctor.change(app, server: server, undo: false) }
             }
             .buttonStyle(.borderedProminent)
-            .help("Update the iMCP command in \(doctor.selected[app.sharedConfig]?.path ?? app.relativePath). Undo is available in this session.")
+            .help(
+                "Update the iMCP command in \(doctor.selected[app.sharedConfig]?.path ?? app.relativePath). Undo is available in this session."
+            )
             .disabled(doctor.writing || doctor.checking || !doctor.executable)
         } else if let app = item.app, let backup = doctor.backups[app.sharedConfig],
-            backup.url == doctor.selected[app.sharedConfig], backup.revision == report?.revision {
+            backup.url == doctor.selected[app.sharedConfig], backup.revision == report?.revision
+        {
             Button("Undo Repair") {
                 Task { await doctor.change(app, server: server, undo: true) }
             }.disabled(doctor.writing || doctor.checking)
@@ -761,8 +784,11 @@ private struct ConnectionRow<Model: SettingsModel>: View {
         } else if diagnostic {
             Image(systemName: "checkmark.circle.fill").foregroundStyle(.green).accessibilityLabel("Passed")
         } else {
-            let state = pending ? "Awaiting key" : connected ? "Connected" : !sessions.isEmpty ? "Starting" :
-                item.clients.isEmpty ? "Configured" : "Idle"
+            let state =
+                pending
+                ? "Awaiting key"
+                : connected
+                    ? "Connected" : !sessions.isEmpty ? "Starting" : item.clients.isEmpty ? "Configured" : "Idle"
             let tint: Color = pending ? .orange : connected ? .green : .secondary
             HStack(spacing: 5) {
                 Circle().fill(tint).frame(width: 6, height: 6)
@@ -797,8 +823,10 @@ private struct AppSettingsDetails<Model: SettingsModel>: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
-            DoctorCheck(title: doctor.installed[app] == nil ? "App not detected" : "App detected",
-                        passed: doctor.installed[app] == nil ? nil : true)
+            DoctorCheck(
+                title: doctor.installed[app] == nil ? "App not detected" : "App detected",
+                passed: doctor.installed[app] == nil ? nil : true
+            )
             Text(doctor.selected[key]?.path ?? "~/" + app.relativePath)
                 .textSelection(.enabled).font(.caption.monospaced()).foregroundStyle(.secondary)
             if let report {
@@ -807,7 +835,9 @@ private struct AppSettingsDetails<Model: SettingsModel>: View {
                     Text("Sessions using this key").font(.headline)
                     SessionChecks(items: server.progress(for: id))
                 } else if report.state == .unknownKey {
-                    Text("Review IMCP_CLIENT_CREDENTIAL in the client. A signature can also authorize it. Reconnect for a new approval if needed.")
+                    Text(
+                        "Review IMCP_CLIENT_CREDENTIAL in the client. A signature can also authorize it. Reconnect for a new approval if needed."
+                    )
                     if report.removableKey {
                         Button("Reset Unknown Key…") { confirmReset = true }
                             .disabled(doctor.checking || doctor.writing)
@@ -817,7 +847,9 @@ private struct AppSettingsDetails<Model: SettingsModel>: View {
                                 }
                                 Button("Cancel", role: .cancel) {}
                             } message: {
-                                Text("This removes only IMCP_CLIENT_CREDENTIAL in the selected file. Reconnect for approval. Undo is available until iMCP quits if the file stays unchanged.")
+                                Text(
+                                    "This removes only IMCP_CLIENT_CREDENTIAL in the selected file. Reconnect for approval. Undo is available until iMCP quits if the file stays unchanged."
+                                )
                             }
                     }
                     if server.hasPendingSetup {
@@ -834,7 +866,9 @@ private struct AppSettingsDetails<Model: SettingsModel>: View {
                 }
             }
             if report?.state == .missing || report?.state == .wrongPath {
-                Text("Only the iMCP server command will be set. JSON formatting may change. Undo is available until iMCP quits, unless the file changes again.")
+                Text(
+                    "Only the iMCP server command will be set. JSON formatting may change. Undo is available until iMCP quits, unless the file changes again."
+                )
             }
             Button(doctor.selected[key] == nil ? "Choose Settings…" : "Change File…") {
                 doctor.select(app)
@@ -874,8 +908,10 @@ struct DoctorSheet<Model: SettingsModel>: View {
 
     private var checks: some View {
         VStack(alignment: .leading, spacing: 9) {
-            DoctorCheck(title: doctor.executable ? "Server executable available" : "Server executable unavailable",
-                        passed: doctor.lastCheck == nil ? nil : doctor.executable)
+            DoctorCheck(
+                title: doctor.executable ? "Server executable available" : "Server executable unavailable",
+                passed: doctor.lastCheck == nil ? nil : doctor.executable
+            )
             HStack {
                 DoctorCheck(title: listenerLabel, passed: doctor.listener.map { $0 == .listening })
                 Spacer()

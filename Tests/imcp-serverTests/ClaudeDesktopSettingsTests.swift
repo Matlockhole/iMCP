@@ -154,7 +154,10 @@ final class ClaudeDesktopSettingsTests: XCTestCase {
         let path = "/new/imcp-server"
         let report = try ConnectionRepair.inspect(url, format: .codex, command: path, trusted: [])
         _ = try ConnectionRepair.apply(report, at: url, format: .codex, command: path)
-        XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), text.replacingOccurrences(of: "/stale", with: "/new"))
+        XCTAssertEqual(
+            try String(contentsOf: url, encoding: .utf8),
+            text.replacingOccurrences(of: "/stale", with: "/new")
+        )
     }
 
     func testRepairsRefuseUnrelatedCommandsAndAmbiguousFiles() throws {
